@@ -2,8 +2,11 @@
 # Export an English-only public copy of this repository to ../yuer-public.
 #
 # The development repo (this one) keeps Chinese docs (docs/, tasker/, AGENTS.md)
-# and its own history; the public copy is a fresh single-commit English tree:
-# code + README + tests + scripts only.
+# and its own history; the public copy carries only code + README + LICENSE +
+# tests + scripts, so its history stays free of CJK text.
+#
+# The two repos evolve in step: run this after each development commit and the
+# public repo gains one English commit for it (its own history, never rewritten).
 #
 # Usage:
 #   scripts/export-public.sh "yuer 0.3.0: description of the change"
@@ -18,8 +21,11 @@ if [ ! -d "$REPO/.git" ]; then
     exit 1
 fi
 
-rm -rf "$DEST"
 mkdir -p "$DEST"
+# Replace everything except .git so the public history accumulates instead of
+# being rebuilt (git add -A then picks up deletions too).
+find "$DEST" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+
 cd "$REPO"
 tar cf - \
     --exclude=.git \
@@ -37,8 +43,9 @@ tar cf - \
     --exclude=.venv \
     . | tar xf - -C "$DEST"
 
-# The public copy must stay free of CJK characters.
-if grep -rlP '[\x{4e00}-\x{9fff}]' "$DEST" 2>/dev/null; then
+# The public copy must stay free of CJK characters (git objects excluded: they
+# are compressed binaries, not content).
+if grep -rlP --exclude-dir=.git '[\x{4e00}-\x{9fff}]' "$DEST" 2>/dev/null; then
     echo "export-public: CJK text found in the public copy, aborting" >&2
     exit 1
 fi

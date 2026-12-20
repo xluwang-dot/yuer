@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yuer"
+version = "0.2.0"
+description = "LFS/ChunOS binary package manager (t0009 rework)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools]
+packages = ["yuer", "yuer.core"]

@@ -1,0 +1,1018 @@
+"""Install / remove / query (t0009-S3).
+
+- ``install``: extract -> validate -> conflict pre-check (D13) -> ``/etc``
+  decisions -> transaction merge (journal + backup) -> ledger -> post
+  verification -> audit; upgrades handle orphans per D14.
+- ``remove``: undo in reverse order, keep ``/etc``; hard protection for the
+  base layer.
+- ``list``: ledger query.
+
+The on-disk ledger text format follows what the forked ``verify.py`` expects:
+``files/<name>`` one path per line (directories carry a trailing ``/``);
+``manifest/<name>`` first line ``# yuer manifest v1``, second line the column
+names, then ``path\\tsha256\\tmode\\towner\\tgroup\\tsize``.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import lzma
+import os
+import shutil
+import stat
+import tarfile
+import tempfile
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .core import chunfile
+from .core import ext as extlib
+from .core import manifest as mf
+from .core.audit import Audit
+from .core.errors import ConflictError, InstallError, NotInstalled, UsageError, VerifyFailed
+from .core.journal import Journal
+from .core.jsonio import (
+    atomic_copy,
+    atomic_write_json,
+    atomic_write_text,
+    sha256_file,
+    sha256_file_or_none,
+)
+from .core.paths import Paths
+from .core.store import PkgDB
+from .core.tree import Member, TreeSecurityError, inspect as inspect_tree
+from .core.txn import Transaction, new_txn_id
+from .verify import E, Finding, refresh_loader, verify_artifacts
+
+MANIFEST_HEADER = "# yuer manifest v1"
+Ask = Callable[[str, str, str], str]  # (path, old, new) -> overwrite|keep|abort
+
+
+@dataclass
+class Item:
+    path: str
+    act: str                      # create_dir|create|replace|delete|keep|noop
+    member: Member | None = None
+    reason: str = ""
+    user_etc: bool = False        # user-confirmed /etc overwrite (creates .old.N)
+
+
+@dataclass
+class Plan:
+    name: str
+    version: str
+    items: list[Item] = field(default_factory=list)
+    decisions: list[dict[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def counts(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for item in self.items:
+            out[item.act] = out.get(item.act, 0) + 1
+        return out
+
+
+# --------------------------------------------------------------------------
+# Ledger and package loading
+# --------------------------------------------------------------------------
+def ensure_ledger(paths: Paths) -> None:
+    if os.path.isfile(paths.pkgdb):
+        return
+    for directory in paths.all_dirs():
+        os.makedirs(directory, exist_ok=True)
+
+
+def _db(paths: Paths) -> dict[str, Any]:
+    store = PkgDB(paths)
+    return store.load() if store.exists() else store.new()
+
+
+def _save_db(paths: Paths, db: dict[str, Any]) -> None:
+    PkgDB(paths).save(db)
+
+
+def _safe_rel(rel: str) -> str:
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        raise InstallError(f"illegal path in package: {rel!r}")
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        raise InstallError(f"illegal path in package: {rel}")
+    return rel
+
+
+def _extract(tf: tarfile.TarFile, stage: str) -> None:
+    """Extract only the ``data/`` subtree; create paths ourselves, never trust
+    the tar."""
+    dir_modes: dict[str, int] = {}
+    hardlinks: list[tuple[str, str]] = []
+    for info in tf.getmembers():
+        name = info.name
+        if name in ("manifest.json", "./manifest.json"):
+            continue
+        if name in (extlib.MEMBER_NAME, "./" + extlib.MEMBER_NAME):
+            # Optional root-level extension member: read and validated by
+            # load_package, never extracted into the system tree.
+            if not info.isfile():
+                raise InstallError(
+                    f"{extlib.MEMBER_NAME} in package must be a regular file"
+                )
+            continue
+        if name in ("data", "./data", "data/", "./data/"):
+            continue
+        for prefix in ("data/", "./data/"):
+            if name.startswith(prefix):
+                rel = _safe_rel(name[len(prefix):])
+                break
+        else:
+            raise InstallError(f"member outside data/ in package: {name}")
+        target = os.path.join(stage, rel)
+        parent = os.path.dirname(target)
+        if info.isdir():
+            os.makedirs(target, exist_ok=True)
+            dir_modes[target] = info.mode
+        elif info.issym():
+            os.makedirs(parent, exist_ok=True)
+            if os.path.lexists(target):
+                os.unlink(target)
+            os.symlink(info.linkname, target)
+        elif info.islnk():
+            hardlinks.append((info.linkname, target))
+        elif info.isfile():
+            os.makedirs(parent, exist_ok=True)
+            src = tf.extractfile(info)
+            if src is None:
+                raise InstallError(f"{rel}: cannot read content")
+            with open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            # Preserve setuid/setgid (t0003): when a tar member carries 4755
+            # it must land in the temp tree as-is, otherwise inspect_tree reads
+            # a mode that already lost setuid; manifest validation then passes
+            # (it trusts the suid declaration) but 4755 cannot be restored on
+            # disk.
+            os.chmod(target, info.mode & 0o7777)
+        else:
+            raise InstallError(f"{rel}: device/FIFO not allowed")
+    for linkname, target in hardlinks:
+        for prefix in ("data/", "./data/"):
+            if linkname.startswith(prefix):
+                linkrel = _safe_rel(linkname[len(prefix):])
+                break
+        else:
+            raise InstallError(f"illegal hard link target: {linkname}")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.link(os.path.join(stage, linkrel), target)
+    for target, mode in sorted(dir_modes.items(), key=lambda kv: kv[0].count("/"), reverse=True):
+        os.chmod(target, mode & 0o7777)
+
+
+def _load_ext(tf: tarfile.TarFile, package: str) -> dict[str, Any]:
+    """Read the optional tar root-level ``ext.json``; absent = empty extension
+    (legal for old packages).
+
+    Unknown namespaces and future ``ext_schema`` values are tolerated and
+    ignored; illegal structure or types reject the package.
+    """
+    names = {extlib.MEMBER_NAME, "./" + extlib.MEMBER_NAME}
+    found = [item for item in tf.getmembers() if item.name in names]
+    if not found:
+        return extlib.empty()
+    if len(found) > 1:
+        raise InstallError(f"{package}: {extlib.MEMBER_NAME} appears more than once")
+    member = found[0]
+    if not member.isfile():
+        raise InstallError(
+            f"{package}: {extlib.MEMBER_NAME} must be a regular file"
+        )
+    if member.size > extlib.MAX_BYTES:
+        raise InstallError(
+            f"{package}: {extlib.MEMBER_NAME} exceeds the {extlib.MAX_BYTES} byte limit"
+        )
+    handle = tf.extractfile(member)
+    if handle is None:
+        raise InstallError(f"{package}: {extlib.MEMBER_NAME} is unreadable")
+    data = handle.read(extlib.MAX_BYTES + 1)
+    try:
+        return extlib.loads(data, where=f"{package}: {extlib.MEMBER_NAME}")
+    except extlib.ExtError as exc:
+        raise InstallError(str(exc)) from None
+
+
+def load_package(
+    package: str,
+) -> tuple[dict[str, Any], list[Member], str, dict[str, Any], bytes]:
+    """Extract and validate a package; return
+    ``(manifest, members, stage, ext, manifest_raw)``."""
+    package = os.path.abspath(package)
+    if not os.path.isfile(package):
+        raise InstallError(f"package file not found: {package}")
+    if package.endswith(".yuerpkg"):
+        raise InstallError(
+            f"old suffix .yuerpkg has been renamed to .chun: {package}\n"
+            "  repack with yuer (the same `yuer <name-version>` command produces .chun)"
+        )
+    stage = tempfile.mkdtemp(prefix="yuer-stage-")
+    try:
+        try:
+            with chunfile.open_archive(package) as tf:
+                try:
+                    member = tf.getmember("manifest.json")
+                except KeyError:
+                    raise InstallError(f"{package}: missing manifest.json") from None
+                handle = tf.extractfile(member)
+                if handle is None:
+                    raise InstallError(f"{package}: manifest.json is unreadable")
+                manifest_raw = handle.read()
+                try:
+                    doc = json.loads(manifest_raw)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise InstallError(
+                        f"{package}: manifest.json is not valid JSON ({exc})"
+                    ) from None
+                problems = mf.validate(doc)
+                if problems:
+                    raise InstallError("invalid manifest: " + "; ".join(problems))
+                ext_doc = _load_ext(tf, package)
+                _extract(tf, stage)
+        except (chunfile.NotChunError, tarfile.TarError, OSError, lzma.LZMAError) as exc:
+            raise InstallError(
+                f"not a valid .chun package: {package} ({exc})\n"
+                "  old-format packages are incompatible; repack with yuer"
+            ) from None
+        members = inspect_tree(stage)
+        mf.check_policy(members)
+        _match_manifest(doc, members)
+    except (TreeSecurityError, mf.ManifestError, InstallError):
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    return doc, members, stage, ext_doc, manifest_raw
+
+
+def _match_manifest(doc: dict[str, Any], members: list[Member]) -> None:
+    rows = {row["path"]: row for row in doc["files"]}
+    got = {member.path: member for member in members}
+    if set(rows) != set(got):
+        extra = sorted(set(got) - set(rows))[:3]
+        missing = sorted(set(rows) - set(got))[:3]
+        raise InstallError(
+            f"package content does not match manifest (extra {extra}, missing {missing})"
+        )
+    for path, row in rows.items():
+        member = got[path]
+        if row["kind"] != member.kind:
+            raise InstallError(f"{path}: kind differs from manifest")
+        # mode must match (including setuid/setgid): otherwise flipping a
+        # permission bit (e.g. dropping setuid) leaves sha256 unchanged yet
+        # escapes manifest validation (t0004 section 11 gap 1).
+        if member.kind != "symlink" and int(row["mode"]) & 0o7777 != member.mode & 0o7777:
+            raise InstallError(
+                f"{path}: mode differs from manifest "
+                f"(manifest {int(row['mode']) & 0o7777:04o}, "
+                f"package {member.mode & 0o7777:04o})"
+            )
+        if member.kind == "file" and row.get("sha256") != member.sha256:
+            raise InstallError(f"{path}: content digest differs from manifest")
+        if member.kind == "symlink" and row.get("link") != member.linkname:
+            raise InstallError(f"{path}: link target differs from manifest")
+
+
+# --------------------------------------------------------------------------
+# Conflict pre-check
+# --------------------------------------------------------------------------
+def _owners(paths: Paths, exclude: str) -> dict[str, str]:
+    owners: dict[str, str] = {}
+    try:
+        names = sorted(os.listdir(paths.files_dir))
+    except FileNotFoundError:
+        return owners
+    for name in names:
+        if name == exclude:
+            continue
+        try:
+            with open(os.path.join(paths.files_dir, name), encoding="utf-8") as fh:
+                for line in fh:
+                    rel = line.strip()
+                    if rel and not rel.endswith("/"):
+                        owners.setdefault(rel, name)
+        except OSError:
+            continue
+    return owners
+
+
+def _same(full: str, row: dict[str, Any]) -> bool:
+    if not os.path.lexists(full):
+        return False
+    if row["kind"] == "symlink":
+        return os.path.islink(full) and os.readlink(full) == row.get("link")
+    if os.path.islink(full) or not os.path.isfile(full):
+        return False
+    return sha256_file_or_none(full) == row.get("sha256")
+
+
+def _same_mode(full: str, member: Member) -> bool:
+    """Content already identical: mode must match too before noop is allowed.
+    Symlinks do not carry modes."""
+    if member.kind == "symlink":
+        return True
+    try:
+        return stat.S_IMODE(os.lstat(full).st_mode) == int(member.mode)
+    except OSError:
+        return False
+
+
+def build_plan(
+    paths: Paths,
+    doc: dict[str, Any],
+    members: list[Member],
+    *,
+    old_entry: dict[str, Any] | None,
+    ask: Ask | None,
+    dry_run: bool,
+) -> Plan:
+    plan = Plan(name=doc["name"], version=doc["version"])
+    owners = _owners(paths, doc["name"])
+    rows = {row["path"]: row for row in doc["files"]}
+    for member in members:
+        full = os.path.join(paths.root, member.path)
+        if member.kind == "dir":
+            if os.path.lexists(full):
+                if not os.path.isdir(full):
+                    raise ConflictError(f"{member.path}: target occupied by a non-directory")
+                plan.items.append(Item(member.path, "noop"))
+            else:
+                plan.items.append(Item(member.path, "create_dir", member))
+            continue
+        owner = owners.get(member.path)
+        if owner is not None:
+            raise ConflictError(f"{member.path}: already owned by package {owner}")
+        row = rows[member.path]
+        if os.path.isdir(full) and not os.path.islink(full):
+            raise ConflictError(f"{member.path}: target is a directory, cannot write a file")
+        if not os.path.lexists(full):
+            plan.items.append(Item(member.path, "create", member))
+            continue
+        if not os.path.isdir(full) and _same(full, row):
+            if member.path.startswith("etc/"):
+                plan.items.append(Item(member.path, "noop", member, "same content"))
+            elif _same_mode(full, member):
+                plan.items.append(
+                    Item(member.path, "noop", member, "same content and mode, registering ownership")
+                )
+            else:
+                plan.items.append(
+                    Item(member.path, "replace", member, "same content, different mode")
+                )
+            continue
+        if member.path.startswith("etc/"):
+            old = _describe(full)
+            new = _describe_row(row)
+            if dry_run:
+                plan.decisions.append({"path": member.path, "action": "ask", "old": old, "new": new})
+                plan.items.append(Item(member.path, "keep", member, "awaiting user confirmation"))
+                continue
+            if ask is None:
+                plan.decisions.append({"path": member.path, "action": "keep", "old": old, "new": new})
+                plan.warnings.append(f"{member.path}: non-interactive, keeping existing config")
+                plan.items.append(Item(member.path, "keep", member, "kept (non-interactive)"))
+                continue
+            choice = ask(member.path, old, new)
+            plan.decisions.append({"path": member.path, "action": choice, "old": old, "new": new})
+            if choice == "abort":
+                raise UsageError(f"aborted by user: {member.path}")
+            if choice == "keep":
+                plan.items.append(Item(member.path, "keep", member, "user kept existing config"))
+            else:
+                plan.items.append(Item(member.path, "replace", member, "user confirmed overwrite", user_etc=True))
+            continue
+        plan.items.append(Item(member.path, "replace", member))
+
+    _plan_orphans(paths, plan, members, old_entry)
+    plan.items.sort(key=lambda item: (0 if item.act == "create_dir" else 1, item.path))
+    return plan
+
+
+def _plan_orphans(
+    paths: Paths,
+    plan: Plan,
+    members: list[Member],
+    old_entry: dict[str, Any] | None,
+) -> None:
+    if not old_entry:
+        return
+    fresh = {member.path for member in members}
+    for row in old_entry.get("files") or []:
+        path = row.get("path")
+        if not path or row.get("kind") == "dir" or path in fresh:
+            continue
+        if path.startswith("etc/"):
+            plan.warnings.append(f"{path}: /etc orphan kept (config belongs to the user)")
+            continue
+        full = os.path.join(paths.root, path)
+        if not os.path.lexists(full):
+            continue
+        if _same(full, row):
+            plan.items.append(Item(path, "delete", reason="upgrade orphan"))
+        else:
+            plan.warnings.append(f"{path}: orphan has been modified, kept")
+
+
+def _describe(full: str) -> str:
+    if os.path.islink(full):
+        return f"link -> {os.readlink(full)}"
+    try:
+        size = os.path.getsize(full)
+        digest = sha256_file_or_none(full) or "-"
+    except OSError:
+        return "unreadable"
+    return f"{size}B {digest}"
+
+
+def _describe_row(row: dict[str, Any]) -> str:
+    if row["kind"] == "symlink":
+        return f"link -> {row.get('link')}"
+    return f"{row.get('size', 0)}B {row.get('sha256') or '-'}"
+
+
+# --------------------------------------------------------------------------
+# Transaction execution
+# --------------------------------------------------------------------------
+def _backup(paths: Paths, txn: str, rel: str) -> str | None:
+    src = os.path.join(paths.root, rel)
+    if not os.path.lexists(src):
+        return None
+    target = os.path.join(paths.backup_dir, txn, rel)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.islink(src):
+        if os.path.lexists(target):
+            os.unlink(target)
+        os.symlink(os.readlink(src), target)
+    elif os.path.isfile(src):
+        atomic_copy(src, target, mode=stat.S_IMODE(os.stat(src).st_mode))
+    else:
+        return None
+    return os.path.relpath(target, paths.lib)
+
+
+def _restore(paths: Paths, backup_rel: str, full: str) -> None:
+    src = os.path.join(paths.lib, backup_rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    if os.path.islink(src):
+        if os.path.lexists(full):
+            os.unlink(full)
+        os.symlink(os.readlink(src), full)
+    else:
+        atomic_copy(src, full, mode=stat.S_IMODE(os.stat(src).st_mode))
+
+
+def _place(member: Member, full: str) -> None:
+    os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
+    if member.kind == "symlink":
+        tmp = f"{full}.yuer-tmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(member.linkname, tmp)
+        os.replace(tmp, full)
+    else:
+        if member.source is None:
+            raise InstallError(f"{member.path}: missing source file")
+        tmp = f"{full}.yuer-tmp"
+        atomic_copy(member.source, tmp, mode=member.mode)
+        if member.sha256 and sha256_file_or_none(tmp) != member.sha256:
+            os.unlink(tmp)
+            raise InstallError(f"{member.path}: content was replaced before install")
+        os.replace(tmp, full)
+        os.chmod(full, member.mode)
+
+
+def _old_path(full: str) -> str:
+    index = 1
+    while os.path.lexists(f"{full}.old.{index}"):
+        index += 1
+    return f"{full}.old.{index}"
+
+
+def _journal(journal: Journal, txn: str, item: Item, act: str, *, backup: str | None = None, pre: str | None = None, reason: str | None = None) -> int:
+    row = journal.intent(
+        txn, act, item.path,
+        backup=backup, pre=pre, reason=reason or item.reason or None,
+    )
+    return int(row["seq"])
+
+
+def execute(
+    paths: Paths,
+    plan: Plan,
+    doc: dict[str, Any],
+    *,
+    manifest_raw: bytes,
+    argv: list[str],
+) -> dict[str, Any]:
+    journal = Journal(paths)
+    txn = new_txn_id(paths, "install", plan.name)
+    audit = Audit(paths)
+    state = Transaction.new(paths, txn, "install", argv)
+    state.save()
+    audit.append(
+        txn, "install", phase="begin",
+        reason=f"install {plan.name} {plan.version}",
+        source=[{"package": plan.name, "version": plan.version}],
+    )
+    old_entry = _db(paths).get("packages", {}).get(plan.name)
+    old_text = _read_ledger_text(paths, plan.name)
+    exclude = {item.path for item in plan.items if item.act == "keep"}
+    placed = 0
+    try:
+        for item in plan.items:
+            full = os.path.join(paths.root, item.path)
+            if item.act == "noop":
+                continue
+            if item.act == "create_dir":
+                seq = _journal(journal, txn, item, "create")
+                os.makedirs(full, exist_ok=True)
+                journal.done(txn, seq, None)
+                placed += 1
+            elif item.act in ("create", "replace"):
+                if item.member is None:
+                    raise InstallError(f"{item.path}: missing member")
+                if item.act == "replace":
+                    pre = sha256_file_or_none(full)
+                    backup = _backup(paths, txn, item.path)
+                    if backup is None:
+                        raise InstallError(f"{item.path}: overwrite required but backup failed")
+                    if item.user_etc:
+                        old = _old_path(full)
+                        oldrel = os.path.relpath(old, paths.root)
+                        seq = _journal(journal, txn, Item(oldrel, "create"), "create", reason="etc backup")
+                        _copy_entry(full, old)
+                        journal.done(txn, seq, None)
+                    seq = _journal(journal, txn, item, "replace", backup=backup, pre=pre)
+                    _place(item.member, full)
+                    journal.done(txn, seq, sha256_file_or_none(full))
+                else:
+                    seq = _journal(journal, txn, item, "create")
+                    _place(item.member, full)
+                    journal.done(txn, seq, sha256_file_or_none(full))
+                placed += 1
+            elif item.act == "delete":
+                pre = sha256_file_or_none(full)
+                backup = _backup(paths, txn, item.path)
+                seq = _journal(journal, txn, item, "delete", backup=backup, pre=pre)
+                if os.path.lexists(full):
+                    os.unlink(full)
+                journal.done(txn, seq, None)
+                placed += 1
+            elif item.act == "keep":
+                journal.intent(txn, "keep", item.path, reason=item.reason or "keep")
+        files_path, manifest_path = _write_ledger(paths, plan.name, doc, exclude)
+        _write_archive(paths, plan.name, manifest_raw)
+        entry = _entry(paths, plan.name, doc, txn, files_path, manifest_path, exclude)
+        owners = _owners(paths, plan.name)
+        findings = verify_artifacts(
+            paths,
+            key=plan.name,
+            # Library subtree: yuer targets LFS, shared libraries live in
+            # /usr/lib (not the package prefix "/"). Passing prefix="/" used
+            # to skip the V14 loader check unconditionally (fixed in t0002 S3).
+            install_root="/usr",
+            entry=entry,
+            manifest_rows=_legacy_rows(doc, exclude),
+            symlinks={
+                row["path"]: row["link"]
+                for row in doc["files"]
+                if row["kind"] == "symlink" and row["path"] not in exclude
+            },
+            owner_of=owners.get,
+        )
+        errors = [finding for finding in findings if finding.level == E]
+        if errors:
+            raise VerifyFailed("post-install verification failed: " + "; ".join(f.render() for f in errors[:6]))
+        db = _db(paths)
+        db["packages"][plan.name] = entry
+        _save_db(paths, db)
+        committed = audit.append(txn, "install", phase="commit", reason=f"{placed} items")
+        db = _db(paths)
+        db["audit_head"] = committed["hash"]
+        _save_db(paths, db)
+        state.commit()
+        return {
+            "txn": txn,
+            "name": plan.name,
+            "version": plan.version,
+            "actions": plan.counts,
+            "warnings": plan.warnings + [f.render() for f in findings if f.level != E],
+        }
+    except BaseException:
+        _rollback(paths, journal, txn)
+        # Rollback may have deleted libraries already recorded in ld.so.cache;
+        # refresh the cache to drop ghost entries (t0002 S3).
+        refresh_loader(paths, "/usr")
+        _restore_ledger_text(paths, plan.name, old_text)
+        _restore_entry(paths, plan.name, old_entry)
+        aborted = audit.append(txn, "install", phase="abort", reason="rollback after failure")
+        db = _db(paths)
+        db["audit_head"] = aborted["hash"]
+        _save_db(paths, db)
+        state.abort()
+        raise
+
+
+def scan_stage(stage: str) -> list[Member]:
+    return inspect_tree(stage)
+
+
+def _ledger_files(paths: Paths, name: str) -> tuple[tuple[str, str], ...]:
+    """The three ledger files rolled back with the transaction: file list,
+    text manifest, and package manifest archive."""
+    return (
+        ("files", os.path.join(paths.files_dir, name)),
+        ("manifest", os.path.join(paths.manifest_dir, name)),
+        ("manifests", os.path.join(paths.manifests_dir, f"{name}.json")),
+    )
+
+
+def _read_ledger_text(paths: Paths, name: str) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for label, target in _ledger_files(paths, name):
+        try:
+            with open(target, encoding="utf-8") as fh:
+                out[label] = fh.read()
+        except FileNotFoundError:
+            out[label] = None
+    return out
+
+
+def _restore_ledger_text(paths: Paths, name: str, old: dict[str, str | None]) -> None:
+    for label, target in _ledger_files(paths, name):
+        text = old.get(label)
+        if text is None:
+            try:
+                os.unlink(target)
+            except FileNotFoundError:
+                pass
+        else:
+            atomic_write_text(target, text, mode=0o644)
+
+
+def _write_archive(paths: Paths, name: str, raw: bytes) -> str:
+    """Archive the package's ``manifest.json`` verbatim (the credential of
+    ledger v2)."""
+    path = os.path.join(paths.manifests_dir, f"{name}.json")
+    atomic_write_text(path, raw.decode("utf-8"), mode=0o644)
+    return path
+
+
+def _copy_entry(src: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    else:
+        atomic_copy(src, dst, mode=stat.S_IMODE(os.stat(src).st_mode))
+
+
+def _rollback(paths: Paths, journal: Journal, txn: str) -> list[str]:
+    problems: list[str] = []
+    for row in reversed(journal.plan(txn)):
+        if row.get("_state") == "undone":
+            continue
+        act = str(row.get("act"))
+        rel = str(row.get("path"))
+        full = os.path.join(paths.root, rel)
+        seq = int(row["seq"])
+        if act == "create":
+            _undo_create(full, row.get("sha256"))
+        elif act in ("replace", "delete"):
+            backup = row.get("backup")
+            if not backup:
+                problems.append(f"{rel}: no backup, cannot undo {act}")
+                continue
+            try:
+                _restore(paths, str(backup), full)
+            except OSError as exc:
+                problems.append(f"{rel}: restore failed ({exc})")
+                continue
+        journal.undone(txn, seq, "rolled-back")
+    return problems
+
+
+def _undo_create(full: str, want: str | None) -> None:
+    if not os.path.lexists(full):
+        return
+    if os.path.isdir(full) and not os.path.islink(full):
+        try:
+            os.rmdir(full)
+        except OSError:
+            return
+        return
+    if os.path.islink(full):
+        os.unlink(full)
+        return
+    actual = sha256_file_or_none(full)
+    if want and actual and actual != want:
+        return
+    os.unlink(full)
+
+
+def _effective(doc: dict[str, Any], exclude: set[str]) -> list[dict[str, Any]]:
+    return [row for row in doc["files"] if row["path"] not in exclude]
+
+
+def _write_ledger(
+    paths: Paths, name: str, doc: dict[str, Any], exclude: set[str]
+) -> tuple[str, str]:
+    lines = [
+        row["path"] + ("/" if row["kind"] == "dir" else "")
+        for row in _effective(doc, exclude)
+    ]
+    files_path = os.path.join(paths.files_dir, name)
+    atomic_write_text(files_path, "\n".join(sorted(lines)) + "\n", mode=0o644)
+    rows = [row for row in _effective(doc, exclude) if row["kind"] != "dir"]
+    text = [MANIFEST_HEADER, "path\tsha256\tmode\towner\tgroup\tsize"]
+    for row in sorted(rows, key=lambda item: item["path"]):
+        text.append(
+            "\t".join(
+                [
+                    row["path"],
+                    str(row.get("sha256") or "-"),
+                    f"{int(row['mode']):04o}",
+                    "0",
+                    "0",
+                    str(row.get("size", 0)),
+                ]
+            )
+        )
+    manifest_path = os.path.join(paths.manifest_dir, name)
+    atomic_write_text(manifest_path, "\n".join(text) + "\n", mode=0o644)
+    return files_path, manifest_path
+
+
+def _entry(
+    paths: Paths,
+    name: str,
+    doc: dict[str, Any],
+    txn: str,
+    files_path: str,
+    manifest_path: str,
+    exclude: set[str],
+) -> dict[str, Any]:
+    """Ledger v2 entry: install facts plus the package's verbatim credential
+    only (no class/depends/hooks semantics)."""
+    effective = _effective(doc, exclude)
+    archive_path = os.path.join(paths.manifests_dir, f"{name}.json")
+    return {
+        "name": name,
+        "version": doc["version"],
+        "release": doc.get("release", 1),
+        "arch": doc.get("arch"),
+        "prefix": doc.get("prefix", "/"),
+        "installed_at": mf.now_utc(),
+        "txn": txn,
+        "files_count": len(effective),
+        "files_digest": sha256_file(files_path),
+        "manifest_digest": sha256_file(manifest_path),
+        # Digest of the package manifest.json archived at install time
+        # (credential; read back for hooks on removal).
+        "manifest": sha256_file(archive_path),
+        "files": [
+            {
+                "path": row["path"],
+                "kind": row["kind"],
+                "sha256": row.get("sha256"),
+                "link": row.get("link"),
+                "mode": row.get("mode"),
+                # t0003: suid/sgid declarations must be persisted in the ledger,
+                # otherwise reinstall/upgrade makes V8 misjudge legitimate
+                # su/passwd/unix_chkpwd as tampering.
+                **({"suid": True} if row.get("suid") else {}),
+                **({"sgid": True} if row.get("sgid") else {}),
+            }
+            for row in effective
+        ],
+    }
+
+
+def check_depends(paths: Paths, doc: dict[str, Any]) -> None:
+    """Dependency check (t0004 section 2.2): unsatisfied ``required`` -> E
+    and the install is rejected; ``optional`` -> W.
+
+    0.2.0 only inspects the current ledger: no recursive solving, no auto
+    install (that is M3's job).
+    """
+    from .core import version as versionlib
+
+    depends = doc.get("depends") or {}
+    installed = _db(paths).get("packages") or {}
+    missing: list[str] = []
+    mismatch: list[str] = []
+    for spec in depends.get("required") or []:
+        name, op, want = versionlib.parse(spec)
+        entry = installed.get(name)
+        if entry is None:
+            missing.append(spec)
+        elif op and not versionlib.satisfies(str(entry.get("version", "")), op, want):
+            mismatch.append(f"{name} {entry.get('version')} does not satisfy {op}{want}")
+    if missing or mismatch:
+        details = []
+        if missing:
+            details.append("missing: " + ", ".join(sorted(missing)))
+        if mismatch:
+            details.append("version mismatch: " + ", ".join(sorted(mismatch)))
+        raise InstallError(
+            f"required dependencies of {doc.get('name')} not satisfied ({'; '.join(details)})"
+        )
+
+
+def optional_depends_warnings(paths: Paths, doc: dict[str, Any]) -> list[str]:
+    """Unsatisfied ``depends.optional`` -> W (features may be limited), never
+    blocks the install."""
+    from .core import version as versionlib
+
+    warnings: list[str] = []
+    depends = doc.get("depends") or {}
+    installed = _db(paths).get("packages") or {}
+    for spec in depends.get("optional") or []:
+        name, op, want = versionlib.parse(spec)
+        entry = installed.get(name)
+        if entry is None:
+            warnings.append(f"optional dependency not installed: {spec} (features may be limited)")
+        elif op and not versionlib.satisfies(str(entry.get("version", "")), op, want):
+            warnings.append(
+                f"optional dependency version mismatch: {name} {entry.get('version')} (features may be limited)"
+            )
+    return warnings
+
+
+def _legacy_rows(doc: dict[str, Any], exclude: set[str]) -> list[dict[str, Any]]:
+    """Convert to the rows verify uses (directories excluded). ``suid``/``sgid``
+    let V8 judge the declarations."""
+    return [
+        {
+            "path": row["path"],
+            "sha256": str(row.get("sha256") or "-"),
+            "mode": f"{int(row.get('mode', 0)):04o}",
+            "owner": "0",
+            "group": "0",
+            "size": str(row.get("size", 0)),
+            "suid": bool(row.get("suid")),
+            "sgid": bool(row.get("sgid")),
+        }
+        for row in _effective(doc, exclude)
+        if row["kind"] != "dir"
+    ]
+
+
+def _drop_ledger(paths: Paths, name: str) -> None:
+    for _label, target in _ledger_files(paths, name):
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+
+
+def _restore_entry(paths: Paths, name: str, entry: dict[str, Any] | None) -> None:
+    db = _db(paths)
+    if entry is None:
+        db["packages"].pop(name, None)
+    else:
+        db["packages"][name] = entry
+    _save_db(paths, db)
+
+
+# --------------------------------------------------------------------------
+# Public entry points
+# --------------------------------------------------------------------------
+def install(
+    paths: Paths,
+    package: str,
+    *,
+    yes: bool = False,
+    dry_run: bool = False,
+    ask: Ask | None = None,
+    argv: list[str] | None = None,
+) -> dict[str, Any]:
+    doc, members, stage, _ext, manifest_raw = load_package(package)
+    try:
+        check_depends(paths, doc)
+        db = _db(paths)
+        old_entry = db.get("packages", {}).get(doc["name"])
+        plan = build_plan(
+            paths, doc, members,
+            old_entry=old_entry,
+            ask=ask,
+            dry_run=dry_run,
+        )
+        plan.warnings.extend(optional_depends_warnings(paths, doc))
+        if dry_run:
+            return {
+                "dry_run": True,
+                "name": doc["name"],
+                "version": doc["version"],
+                "actions": plan.counts,
+                "etc": plan.decisions,
+                "warnings": plan.warnings,
+            }
+        ensure_ledger(paths)
+        return execute(
+            paths, plan, doc, manifest_raw=manifest_raw, argv=argv or []
+        )
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def remove(
+    paths: Paths,
+    name: str,
+    *,
+    argv: list[str] | None = None,
+) -> dict[str, Any]:
+    db = _db(paths)
+    entry = (db.get("packages") or {}).get(name)
+    if entry is None:
+        raise NotInstalled(f"{name} is not installed")
+    journal = Journal(paths)
+    audit = Audit(paths)
+    txn = new_txn_id(paths, "remove", name)
+    state = Transaction.new(paths, txn, "remove", argv or [])
+    state.save()
+    audit.append(txn, "remove", phase="begin", reason=f"remove {name}")
+    files = [row for row in entry.get("files") or [] if row.get("kind") != "dir"]
+    dirs = [row for row in entry.get("files") or [] if row.get("kind") == "dir"]
+    kept: list[str] = []
+    freed = 0
+    try:
+        for row in reversed(files):
+            path = str(row.get("path"))
+            if path.startswith("etc/"):
+                kept.append(path)
+                continue
+            full = os.path.join(paths.root, path)
+            if not os.path.lexists(full):
+                continue
+            if not _same(full, row):
+                kept.append(path)
+                continue
+            pre = sha256_file_or_none(full)
+            backup = _backup(paths, txn, path)
+            item = Item(path, "delete", reason="remove")
+            seq = _journal(journal, txn, item, "delete", backup=backup, pre=pre)
+            os.unlink(full)
+            journal.done(txn, seq, None)
+            freed += 1
+        for row in sorted(dirs, key=lambda item: str(item.get("path")).count("/"), reverse=True):
+            full = os.path.join(paths.root, str(row.get("path")))
+            try:
+                os.rmdir(full)
+            except OSError:
+                pass
+        _drop_ledger(paths, name)
+        db = _db(paths)
+        db["packages"].pop(name, None)
+        _save_db(paths, db)
+        committed = audit.append(txn, "remove", phase="commit", reason=f"deleted {freed} files")
+        db = _db(paths)
+        db["audit_head"] = committed["hash"]
+        _save_db(paths, db)
+        state.commit()
+        return {"txn": txn, "name": name, "deleted": freed, "kept": kept}
+    except BaseException:
+        _rollback(paths, journal, txn)
+        audit.append(txn, "remove", phase="abort", reason="rollback after failure")
+        state.abort()
+        raise
+
+
+def _archive_description(paths: Paths, name: str) -> str:
+    """Read the description from the archived manifest (ledger v2 stores no
+    semantics); empty when absent."""
+    try:
+        with open(
+            os.path.join(paths.manifests_dir, f"{name}.json"),
+            encoding="utf-8",
+        ) as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    return str(doc.get("description") or "")
+
+
+def listing(paths: Paths, pattern: str = "") -> list[dict[str, Any]]:
+    db = _db(paths)
+    rows = []
+    for name in sorted(db.get("packages") or {}):
+        if pattern and not fnmatch.fnmatch(name, pattern) and pattern not in name:
+            continue
+        entry = db["packages"][name]
+        rows.append(
+            {
+                "name": name,
+                "version": entry.get("version"),
+                "files_count": entry.get("files_count"),
+                "installed_at": entry.get("installed_at"),
+                "description": _archive_description(paths, name),
+            }
+        )
+    return rows

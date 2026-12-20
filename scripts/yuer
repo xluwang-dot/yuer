@@ -1,0 +1,26 @@
+#!/bin/sh
+# yuer launcher: works from any directory.
+#   - run directly: /root/yuer/scripts/yuer        -> locates the repo itself
+#   - symlink into PATH: ln -s /root/yuer/scripts/yuer /usr/local/bin/yuer
+#   - when copied into PATH set YUER_REPO=/root/yuer (a copy cannot locate the repo)
+set -e
+
+SELF=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+
+if [ -n "${YUER_REPO:-}" ]; then
+    REPO=$YUER_REPO
+elif [ -f "$SCRIPT_DIR/../yuer/__init__.py" ]; then
+    REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+elif [ -f "$SCRIPT_DIR/yuer/__init__.py" ]; then
+    REPO=$SCRIPT_DIR
+else
+    echo "yuer: repository directory not found (script is in $SCRIPT_DIR)." >&2
+    echo "  use a symlink: ln -sf /root/yuer/scripts/yuer /usr/local/bin/yuer" >&2
+    echo "  or set the env var: export YUER_REPO=/root/yuer" >&2
+    exit 5
+fi
+
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+export YUER_HOME="${YUER_HOME:-$REPO}"
+exec python3 -m yuer "$@"

@@ -17,7 +17,7 @@ import sys
 import tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXCLUDE_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv", "dist", "stage"}
+EXCLUDE_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv", "dist", "stage", "releasepks"}
 EXCLUDE_SUFFIX = (".pyc", ".pyo", ".chun", ".yuerpkg", ".tar.gz")
 
 

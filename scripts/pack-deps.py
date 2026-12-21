@@ -222,16 +222,20 @@ def load_list(path: str) -> dict[str, dict]:
 
 def detect_list(explicit: str | None) -> str | None:
     """Locate the core list: --list -> $YUER_CORE_LIST -> next to this script ->
-    ../dist of the repo."""
+    sibling chunosbook (authoritative) -> legacy ../dist of the repo."""
     if explicit:
         return explicit
     env = os.environ.get("YUER_CORE_LIST", "").strip()
     if env:
         return env
     here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.dirname(here)
     for cand in (
         os.path.join(here, "chunos-core-packages.md"),
-        os.path.join(os.path.dirname(here), "..", "dist", "chunos-core-packages.md"),
+        # authoritative location: sibling chunosbook repo
+        os.path.join(repo, "..", "chunosbook", "01-core-packages-spec", "chunos-core-packages.md"),
+        # legacy fallback (kept for older checkouts)
+        os.path.join(repo, "..", "dist", "chunos-core-packages.md"),
     ):
         if os.path.isfile(cand):
             return os.path.normpath(cand)

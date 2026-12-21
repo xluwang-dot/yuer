@@ -804,11 +804,15 @@ def check_depends(paths: Paths, doc: dict[str, Any]) -> None:
 
     depends = doc.get("depends") or {}
     installed = _db(paths).get("packages") or {}
+    # Ledger keys use the package's canonical name (e.g. "Linux-PAM"), while
+    # dependency declarations may be normalized to lowercase by pack-deps.
+    # Match case-insensitively; the ledger still holds the canonical spelling.
+    by_lower = {str(key).lower(): value for key, value in installed.items()}
     missing: list[str] = []
     mismatch: list[str] = []
     for spec in depends.get("required") or []:
         name, op, want = versionlib.parse(spec)
-        entry = installed.get(name)
+        entry = by_lower.get(name.lower())
         if entry is None:
             missing.append(spec)
         elif op and not versionlib.satisfies(str(entry.get("version", "")), op, want):
@@ -832,9 +836,10 @@ def optional_depends_warnings(paths: Paths, doc: dict[str, Any]) -> list[str]:
     warnings: list[str] = []
     depends = doc.get("depends") or {}
     installed = _db(paths).get("packages") or {}
+    by_lower = {str(key).lower(): value for key, value in installed.items()}
     for spec in depends.get("optional") or []:
         name, op, want = versionlib.parse(spec)
-        entry = installed.get(name)
+        entry = by_lower.get(name.lower())
         if entry is None:
             warnings.append(f"optional dependency not installed: {spec} (features may be limited)")
         elif op and not versionlib.satisfies(str(entry.get("version", "")), op, want):

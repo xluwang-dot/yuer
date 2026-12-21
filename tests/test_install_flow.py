@@ -492,6 +492,27 @@ class DependsTests(Base):
         result = self.install(package)
         self.assertFalse(any("optional dependency" in w for w in result["warnings"]))
 
+    def test_required_case_insensitive(self) -> None:
+        """Ledger keys keep the canonical LFS spelling (Linux-PAM), but
+        pack-deps normalizes declared dependencies to lowercase (linux-pam).
+        Matching must ignore case."""
+        self.install(self._pkg("Linux-PAM", "1.7.2", {"usr/lib/libpam.so": b"p"}))
+        package = self._pkg(
+            "demo", "1.0", {"usr/bin/demo": b"x"},
+            depends_required=["linux-pam>=1.7"],
+        )
+        result = self.install(package)
+        self.assertEqual(result["name"], "demo")
+
+    def test_optional_case_insensitive(self) -> None:
+        self.install(self._pkg("Linux-PAM", "1.7.2", {"usr/lib/libpam.so": b"p"}))
+        package = self._pkg(
+            "demo", "1.0", {"usr/bin/demo": b"x"},
+            depends_optional=["linux-pam>=1.7"],
+        )
+        result = self.install(package)
+        self.assertFalse(any("optional dependency" in w for w in result["warnings"]))
+
 
 class PackageFormatTests(Base):
     """schema=2 header and manifest validation (t0004 S1)."""

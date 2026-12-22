@@ -84,8 +84,22 @@ class InstallTests(Base):
         package = self.pack()
         result = self.install(package, dry_run=True)
         self.assertTrue(result["dry_run"])
+        self.assertEqual(result["changes"], [])
         self.assertFalse(os.path.exists(os.path.join(self.root, "usr")))
         self.assertFalse(os.path.isfile(self.paths.pkgdb))
+
+    def test_dry_run_reports_replace_path(self) -> None:
+        target = os.path.join(self.root, "usr/bin/demo")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as fh:
+            fh.write(b"old build")
+        package = self.pack()
+        result = self.install(package, dry_run=True)
+        self.assertEqual(
+            result["changes"],
+            [{"action": "replace", "path": "usr/bin/demo", "reason": ""}],
+        )
+        self.assertEqual(result["actions"].get("replace"), 1)
 
     def test_unowned_file_overwritten_and_recorded(self) -> None:
         target = os.path.join(self.root, "usr/bin/demo")

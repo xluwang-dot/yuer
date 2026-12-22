@@ -915,6 +915,13 @@ def install(
                 "name": doc["name"],
                 "version": doc["version"],
                 "actions": plan.counts,
+                # Which existing files would actually be touched (noop omitted):
+                # these are the ones that matter for a running system.
+                "changes": [
+                    {"action": item.act, "path": item.path, "reason": item.reason}
+                    for item in plan.items
+                    if item.act in ("replace", "delete")
+                ],
                 "etc": plan.decisions,
                 "warnings": plan.warnings,
             }

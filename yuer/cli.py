@@ -205,6 +205,9 @@ def _run(args: argparse.Namespace, json_mode: bool) -> int:
         if result.get("dry_run"):
             print(f"(dry-run) {result['name']} {result['version']}")
             print("actions: " + _counts(result.get("actions") or {}))
+            for change in result.get("changes") or []:
+                reason = change.get("reason") or "content differs"
+                print(f"  {change['action']}: /{change['path']} ({reason})")
             for row in result.get("etc") or []:
                 print(f"  /etc pending confirmation: /{row['path']} ({row.get('old')} -> {row.get('new')})")
             for warning in result.get("warnings") or []:

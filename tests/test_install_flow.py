@@ -101,6 +101,20 @@ class InstallTests(Base):
         )
         self.assertEqual(result["actions"].get("replace"), 1)
 
+    def test_reinstall_symlink_to_dir_is_noop(self) -> None:
+        """A symlink pointing at a directory must stay noop on reinstall:
+        os.path.isdir() follows links, so the old guard demoted it to replace."""
+        stage = make_stage(
+            self.base,
+            {"usr/share/doc/target/README": b"x"},
+            {"usr/share/doc/demo": "target"},
+        )
+        package = self.pack(stage=stage)
+        self.install(package)
+        result = self.install(package, dry_run=True)
+        self.assertEqual(result["actions"].get("replace", 0), 0)
+        self.assertEqual(result["changes"], [])
+
     def test_unowned_file_overwritten_and_recorded(self) -> None:
         target = os.path.join(self.root, "usr/bin/demo")
         os.makedirs(os.path.dirname(target))

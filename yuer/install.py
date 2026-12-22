@@ -354,7 +354,7 @@ def build_plan(
         if not os.path.lexists(full):
             plan.items.append(Item(member.path, "create", member))
             continue
-        if not os.path.isdir(full) and _same(full, row):
+        if (os.path.islink(full) or not os.path.isdir(full)) and _same(full, row):
             if member.path.startswith("etc/"):
                 plan.items.append(Item(member.path, "noop", member, "same content"))
             elif _same_mode(full, member):

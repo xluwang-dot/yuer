@@ -45,6 +45,8 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
+from .core.progress import Progress
+
 ELF_MAGIC = b"\x7fELF"
 AR_MAGIC = b"!<arch>\n"
 DEBUG_SUFFIX = ".dbg"
@@ -206,6 +208,7 @@ def process(
     *,
     keep_debug: bool = False,
     drop_la: bool = True,
+    progress: bool = False,
 ) -> StripReport:
     """Process the staging tree in place and return statistics. Whole classes
     are skipped when the tools are missing."""
@@ -217,15 +220,19 @@ def process(
     objcopy_bin = shutil.which("objcopy")
     can_strip = bool(strip_bin)
 
+    # Collect candidate files first so the progress total is exact.
+    candidates: list[tuple[str, bool]] = []
     for path in iter_regular_files(stage):
-        magic = _magic(path)
-        is_elf = magic.startswith(ELF_MAGIC)
-        is_ar = magic.startswith(AR_MAGIC)
-
         if path.endswith(DEBUG_SUFFIX):
             continue
-        if not (is_elf or is_ar):
-            continue
+        magic = _magic(path)
+        is_elf = magic.startswith(ELF_MAGIC)
+        if is_elf or magic.startswith(AR_MAGIC):
+            candidates.append((path, is_elf))
+
+    prog = Progress(len(candidates), "strip", enabled=progress)
+    for path, is_elf in candidates:
+        prog.tick()
         if not can_strip:
             report.note = "strip not found, skipping ELF/.a processing (set YUER_NO_STRIP=1 to silence)"
             continue
@@ -267,6 +274,8 @@ def process(
                 report.ar += 1
             else:
                 report.unchanged += 1
+
+    prog.close()
 
     if drop_la:
         for path in iter_regular_files(stage):

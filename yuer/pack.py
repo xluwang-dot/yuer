@@ -25,6 +25,7 @@ from . import strip as stripper
 from .core import chunfile
 from .core import ext as extlib
 from .core import manifest as mf
+from .core.progress import Progress
 from .core.tree import Member, TreeSecurityError, inspect as inspect_tree
 
 PACKAGE_SUFFIX = ".chun"
@@ -198,6 +199,7 @@ def pack(
     strip: bool = True,
     keep_debug: bool = False,
     report_out: list[stripper.StripReport | None] | None = None,
+    progress: bool = False,
 ) -> str:
     """Produce a ``.chun`` and return its absolute path.
 
@@ -209,7 +211,7 @@ def pack(
     report = None
     if strip and os.environ.get("YUER_NO_STRIP", "").strip() not in ("1", "yes", "true"):
         try:
-            report = stripper.process(stage, keep_debug=keep_debug)
+            report = stripper.process(stage, keep_debug=keep_debug, progress=progress)
         except (OSError, ValueError) as exc:
             raise PackError(f"pre-pack strip failed: {exc}") from None
     if report_out is not None:
@@ -266,6 +268,7 @@ def pack(
             data.uname = data.gname = "root"
             data.mtime = epoch if epoch is not None else 0
             archive.addfile(data)
+            prog = Progress(len(members), "pack", enabled=progress)
             for member in members:
                 if member.source is None:
                     raise PackError(f"{member.path}: missing source path")
@@ -275,4 +278,6 @@ def pack(
                     recursive=False,
                     filter=_filter(member, epoch),
                 )
+                prog.tick()
+            prog.close()
     return target

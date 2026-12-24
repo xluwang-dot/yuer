@@ -88,6 +88,20 @@ class InstallTests(Base):
         self.assertFalse(os.path.exists(os.path.join(self.root, "usr")))
         self.assertFalse(os.path.isfile(self.paths.pkgdb))
 
+    def test_progress_enabled_writes_stderr_only(self) -> None:
+        import io
+        import sys
+        import contextlib
+
+        err = io.StringIO()
+        out = io.StringIO()
+        package = self.pack()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            result = self.install(package, progress=True)
+        self.assertEqual(result["name"], "demo")
+        self.assertIn("install: ", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
     def test_dry_run_reports_replace_path(self) -> None:
         target = os.path.join(self.root, "usr/bin/demo")
         os.makedirs(os.path.dirname(target), exist_ok=True)

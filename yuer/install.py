@@ -40,6 +40,7 @@ from .core.jsonio import (
     sha256_file_or_none,
 )
 from .core.paths import Paths
+from .core.progress import Progress
 from .core.store import PkgDB
 from .core.tree import Member, TreeSecurityError, inspect as inspect_tree
 from .core.txn import Transaction, new_txn_id
@@ -509,6 +510,7 @@ def execute(
     *,
     manifest_raw: bytes,
     argv: list[str],
+    progress: bool = False,
 ) -> dict[str, Any]:
     journal = Journal(paths)
     txn = new_txn_id(paths, "install", plan.name)
@@ -524,8 +526,10 @@ def execute(
     old_text = _read_ledger_text(paths, plan.name)
     exclude = {item.path for item in plan.items if item.act == "keep"}
     placed = 0
+    prog = Progress(len(plan.items), "install", enabled=progress)
     try:
         for item in plan.items:
+            prog.tick()
             full = os.path.join(paths.root, item.path)
             if item.act == "noop":
                 continue
@@ -592,6 +596,7 @@ def execute(
         db = _db(paths)
         db["packages"][plan.name] = entry
         _save_db(paths, db)
+        prog.close()
         committed = audit.append(txn, "install", phase="commit", reason=f"{placed} items")
         db = _db(paths)
         db["audit_head"] = committed["hash"]
@@ -896,6 +901,7 @@ def install(
     dry_run: bool = False,
     ask: Ask | None = None,
     argv: list[str] | None = None,
+    progress: bool = False,
 ) -> dict[str, Any]:
     doc, members, stage, _ext, manifest_raw = load_package(package)
     try:
@@ -927,7 +933,8 @@ def install(
             }
         ensure_ledger(paths)
         return execute(
-            paths, plan, doc, manifest_raw=manifest_raw, argv=argv or []
+            paths, plan, doc, manifest_raw=manifest_raw, argv=argv or [],
+            progress=progress,
         )
     finally:
         shutil.rmtree(stage, ignore_errors=True)

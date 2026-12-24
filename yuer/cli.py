@@ -141,6 +141,7 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
         strip=not args.no_strip,
         keep_debug=args.keep_debug,
         report_out=reports,
+        progress=not json_mode,
         class_=args.class_ or "",
         depends_required=_csv(args.depends),
         depends_optional=_csv(args.optional_deps),
@@ -197,7 +198,7 @@ def _run(args: argparse.Namespace, json_mode: bool) -> int:
         with exclusive(paths):
             result = installer.install(
                 paths, package, yes=args.yes, dry_run=args.dry_run, ask=ask,
-                argv=["yuer", "install", package],
+                argv=["yuer", "install", package], progress=not json_mode,
             )
         if json_mode:
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))

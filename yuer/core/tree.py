@@ -35,6 +35,10 @@ import os
 import posixpath
 import stat
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .progress import Progress
 from typing import Iterable
 
 from .jsonio import sha256_file, sha256_hex
@@ -100,6 +104,7 @@ def inspect(
     *,
     hashes: bool = True,
     skip: Iterable[str] = (),
+    progress: Progress | None = None,
 ) -> list[Member]:
     """Validate the whole tree; any illegal entry raises
     :class:`TreeSecurityError`.
@@ -126,6 +131,8 @@ def inspect(
             rel = _rel_path(root, full)
             if rel in skipped:
                 continue
+            if progress is not None:
+                progress.tick()
             if rel in seen:
                 raise TreeSecurityError(f"duplicate path: {rel}")
             seen.add(rel)

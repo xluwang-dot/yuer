@@ -201,6 +201,8 @@ def _load_ext(tf: tarfile.TarFile, package: str) -> dict[str, Any]:
 
 def load_package(
     package: str,
+    *,
+    progress: bool = False,
 ) -> tuple[dict[str, Any], list[Member], str, dict[str, Any], bytes]:
     """Extract and validate a package; return
     ``(manifest, members, stage, ext, manifest_raw)``."""
@@ -212,10 +214,17 @@ def load_package(
             f"old suffix .yuerpkg has been renamed to .chun: {package}\n"
             "  repack with yuer (the same `yuer <name-version>` command produces .chun)"
         )
+    mib = 1 << 20
+    compressed = max(0, os.path.getsize(package) - len(chunfile.MAGIC))
+    unpack_prog = Progress(
+        max(1, (compressed + mib - 1) // mib), "unpack",
+        enabled=progress, step=8,
+    )
+    verify_prog = Progress(0, "verify", enabled=progress)
     stage = tempfile.mkdtemp(prefix="yuer-stage-")
     try:
         try:
-            with chunfile.open_archive(package) as tf:
+            with chunfile.open_archive(package, progress=unpack_prog) as tf:
                 try:
                     member = tf.getmember("manifest.json")
                 except KeyError:
@@ -235,12 +244,17 @@ def load_package(
                     raise InstallError("invalid manifest: " + "; ".join(problems))
                 ext_doc = _load_ext(tf, package)
                 _extract(tf, stage)
+            unpack_prog.close()
         except (chunfile.NotChunError, tarfile.TarError, OSError, lzma.LZMAError) as exc:
+            unpack_prog.close()
             raise InstallError(
                 f"not a valid .chun package: {package} ({exc})\n"
                 "  old-format packages are incompatible; repack with yuer"
             ) from None
-        members = inspect_tree(stage)
+        verify_prog.total = len(doc.get("files") or [])
+        verify_prog.enabled = progress and verify_prog.total > 0
+        members = inspect_tree(stage, progress=verify_prog)
+        verify_prog.close()
         mf.check_policy(members)
         _match_manifest(doc, members)
     except (TreeSecurityError, mf.ManifestError, InstallError):
@@ -332,11 +346,14 @@ def build_plan(
     old_entry: dict[str, Any] | None,
     ask: Ask | None,
     dry_run: bool,
+    progress: bool = False,
 ) -> Plan:
     plan = Plan(name=doc["name"], version=doc["version"])
     owners = _owners(paths, doc["name"])
     rows = {row["path"]: row for row in doc["files"]}
+    plan_prog = Progress(len(members), "plan", enabled=progress)
     for member in members:
+        plan_prog.tick()
         full = os.path.join(paths.root, member.path)
         if member.kind == "dir":
             if os.path.lexists(full):
@@ -390,6 +407,7 @@ def build_plan(
             continue
         plan.items.append(Item(member.path, "replace", member))
 
+    plan_prog.close()
     _plan_orphans(paths, plan, members, old_entry)
     plan.items.sort(key=lambda item: (0 if item.act == "create_dir" else 1, item.path))
     return plan
@@ -903,7 +921,7 @@ def install(
     argv: list[str] | None = None,
     progress: bool = False,
 ) -> dict[str, Any]:
-    doc, members, stage, _ext, manifest_raw = load_package(package)
+    doc, members, stage, _ext, manifest_raw = load_package(package, progress=progress)
     try:
         check_depends(paths, doc)
         db = _db(paths)
@@ -913,6 +931,7 @@ def install(
             old_entry=old_entry,
             ask=ask,
             dry_run=dry_run,
+            progress=progress,
         )
         plan.warnings.extend(optional_depends_warnings(paths, doc))
         if dry_run:

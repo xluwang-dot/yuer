@@ -21,7 +21,10 @@ import lzma
 import os
 import tarfile
 from contextlib import contextmanager
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
+
+if TYPE_CHECKING:
+    from .progress import Progress
 
 # 8 bytes: 7 ASCII + NUL.
 MAGIC = b"CHUNPKG\x00"
@@ -35,10 +38,12 @@ class _OffsetFile(io.RawIOBase):
     """A file starting at ``start`` that presents itself as starting at 0
     (seek/tell work)."""
 
-    def __init__(self, handle, start: int) -> None:
+    def __init__(self, handle, start: int, progress: Progress | None = None) -> None:
         super().__init__()
         self._handle = handle
         self._start = start
+        self._progress = progress
+        self._acc = 0
         handle.seek(start)
 
     def readable(self) -> bool:
@@ -48,7 +53,14 @@ class _OffsetFile(io.RawIOBase):
         return True
 
     def readinto(self, buffer) -> int:  # type: ignore[override]
-        return self._handle.readinto(buffer)
+        n = self._handle.readinto(buffer)
+        if n and self._progress is not None:
+            # One tick per MiB of compressed stream consumed.
+            self._acc += n
+            while self._acc >= (1 << 20):
+                self._acc -= 1 << 20
+                self._progress.tick()
+        return n
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
         if whence == io.SEEK_SET:
@@ -70,9 +82,10 @@ def has_magic(path: str) -> bool:
 
 
 @contextmanager
-def open_archive(path: str) -> Iterator[tarfile.TarFile]:
+def open_archive(path: str, *, progress: Progress | None = None) -> Iterator[tarfile.TarFile]:
     """Validate the magic, then open the tar (random access). No magic ->
-    :class:`NotChunError`."""
+    :class:`NotChunError`. ``progress``, if given, ticks once per MiB of
+    compressed stream consumed."""
     handle = open(path, "rb")
     try:
         head = handle.read(len(MAGIC))
@@ -80,7 +93,7 @@ def open_archive(path: str) -> Iterator[tarfile.TarFile]:
             raise NotChunError(
                 f"not a valid .chun (missing {MAGIC!r} header): {path}"
             )
-        stream = lzma.LZMAFile(_OffsetFile(handle, len(MAGIC)), "r")
+        stream = lzma.LZMAFile(_OffsetFile(handle, len(MAGIC), progress), "r")
         archive = tarfile.open(fileobj=stream, mode="r:")
     except BaseException:
         handle.close()

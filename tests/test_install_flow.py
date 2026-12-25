@@ -338,7 +338,8 @@ class ForgedPackageTests(Base):
 
 
 class CliTests(Base):
-    def test_non_tty_requires_yes(self) -> None:
+    def test_non_tty_installs_by_default(self) -> None:
+        """0.3.0: --yes is the default (non-interactive, /etc conflicts keep)."""
         import contextlib
         import io
         import sys
@@ -349,10 +350,11 @@ class CliTests(Base):
         package = self.pack()
         # force a non-tty so results do not differ when tests run inside an interactive terminal
         with mock.patch.object(sys, "stdin", io.StringIO("")):
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc = cli.main(["--root", self.root, "install", package])
-        self.assertEqual(rc, 2)
-        self.assertFalse(os.path.exists(os.path.join(self.root, "usr/bin/demo")))
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(["--root", self.root, "install", package])
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "usr/bin/demo")))
 
     def test_implicit_pack_from_stage(self) -> None:
         import contextlib

@@ -105,6 +105,21 @@ class Paths:
     def lock(self) -> str:
         return os.path.join(self.lib, "lock")
 
+    # ---- repository cache (server data fetched by `yuer update`) ----
+    @property
+    def server_dir(self) -> str:
+        return os.path.join(self.lib, "server")
+
+    @property
+    def server_index(self) -> str:
+        """Cached repository index (raw bytes as fetched by `yuer update`)."""
+        return os.path.join(self.server_dir, "index.json")
+
+    @property
+    def server_meta(self) -> str:
+        """Cache credentials: source url, fetched_at, etag, sha256(index.json)."""
+        return os.path.join(self.server_dir, "index.meta.json")
+
     # ---- host-side paths (read-only or transaction-scoped) ----
     @property
     def log_packages(self) -> str:

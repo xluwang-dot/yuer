@@ -7,9 +7,10 @@ Python standard library + tar, zero third-party dependencies.
 ## Status
 
 S1 (security core), S2 (packer) and S3 (the install loop: pack/install/remove/list)
-are complete, **217 tests green**. S4 (the 88-package staging cheat sheet plus the
-acceptance checklist) is still pending; the overall design lives in the project
-task archive.
+are complete; 0.3.0 adds the repository client (`update`/`install <name>`/`search`,
+`list <name>` availability, `remove` reverse-dependency warnings). S4 (the
+88-package staging cheat sheet plus the acceptance checklist) is still pending;
+the overall design lives in the project task archive.
 
 ## Target workflow (LFS chapter 8, inside the chroot)
 
@@ -22,17 +23,33 @@ yuer zlib-1.3.2                                    # strips automatically (keeps
 yuer install zlib-1.3.2-1.x86_64.chun
 ```
 
-## Command surface (V1, implemented)
+## Command surface (0.3.0)
 
 ```
 yuer <name-version>                         find the directory under the staging root and pack it
 yuer pack <dir|abs-path>                    same, explicit form
-yuer install <pkg> [--yes] [--dry-run]      install + ledger v2 (created automatically on first use)
-yuer remove <name>                          uninstall
-yuer list [pattern]                         query the ledger
+yuer install <file.chun>                    install a local package file
+yuer install <name>...                      install/upgrade package names from the repository
+yuer remove <name>                          uninstall (warns when other packages depend on it)
+yuer list [name]                            installed packages (+ repository availability)
+yuer update                                 refresh the index and upgrade installed packages
+yuer search <pattern>                       filename search (local ledger + repository API)
 
 python3 scripts/legacy/upgrade-ledger-v2.py [--root DIR] [--dry-run]   # one-shot: old ledger v1 -> v2
 ```
+
+Repository configuration lives in `<root>/etc/yuer/config.json`:
+
+```json
+{"repo": "https://repo.example/chunos"}
+```
+
+`yuer update` fetches `<repo>/index.json` into `<root>/var/lib/yuer/server/`
+(`index.json` + `index.meta.json`) and then upgrades every installed package to
+the repository's latest version. `yuer install <name>` uses the cached index
+(four local checks; run `yuer update` first when missing) and closes required
+dependencies locally. `--yes` is the default behaviour (non-interactive,
+`/etc` conflicts keep the existing file).
 
 Global options: `--stage DIR` / `--out DIR` / `--root DIR` / `--json`.
 

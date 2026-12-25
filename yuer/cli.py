@@ -1,15 +1,21 @@
-"""Command-line entry (V1). Usage:
+"""Command-line entry (0.3.0). Usage:
 
     yuer <name-version>            find that directory under the staging root and
                                    pack it (implies pack)
     yuer pack <dir>                same, explicit form
-    yuer install <pkg> [--yes] [--dry-run]
-    yuer remove <name>
-    yuer list [pattern]
+    yuer install <file.chun>       install a local package file
+    yuer install <name>...         install/upgrade package names from the repository
+    yuer remove <name>             uninstall (warns about reverse dependencies)
+    yuer list [name]               installed packages (+ repository availability)
+    yuer update                    refresh the index and upgrade installed packages
+    yuer search <pattern>          filename search (ledger + repository API)
 
 Staging root resolution: ``--stage`` -> ``$YUER_STAGE`` -> ``$YUER_HOME/stage``
 -> ``<repo>/stage``. The package name and version are split from the directory
 name (``bison-3.8.2`` -> name=bison, version=3.8.2).
+
+``--yes`` is the default behaviour (non-interactive, ``/etc`` conflicts keep the
+existing file); the flag is still accepted for compatibility.
 """
 
 from __future__ import annotations
@@ -17,24 +23,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 from typing import Any
 
 from . import config
 from . import install as installer
 from . import pack as packer
+from . import repo as repolib
 from .core.errors import UsageError, YuerError
 from .core.lock import LockBusy, exclusive
 from .core.paths import Paths
 
-COMMANDS = ("pack", "install", "remove", "list")
+COMMANDS = ("pack", "install", "remove", "list", "update", "search")
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yuer",
         description="LFS/ChunOS binary package manager (t0009)",
-        epilog="examples: yuer bison-3.8.2   |   yuer install bison-3.8.2-1.x86_64.chun --yes",
+        epilog="examples: yuer bison-3.8.2   |   yuer install bison-3.8.2-1.x86_64.chun"
+               "   |   yuer update   |   yuer search libc.so",
     )
     parser.add_argument("--root", default=os.environ.get("YUER_ROOT", "/"),
                         help="treat <dir> as the system root (test isolation)")
@@ -47,7 +57,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-debug", action="store_true", dest="keep_debug",
                         help="keep .dbg while stripping (default: drop it, dynamic symbol table only)")
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--yes", action="store_true")
+    parser.add_argument("--yes", action="store_true",
+                        help="accepted for compatibility; non-interactive is already the default")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run")
     parser.add_argument("--class", dest="class_", default=None,
                         help="package class core|port (required for pack, no default)")
@@ -62,7 +73,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-url", dest="source_url", default=None)
     parser.add_argument("--source-sha256", dest="source_sha256", default=None)
     parser.add_argument("target", nargs="?",
-                        help="directory name (bison-3.8.2) or command pack/install/remove/list")
+                        help="directory name (bison-3.8.2) or command pack/install/remove/list/update/search")
     parser.add_argument("rest", nargs="*", help=argparse.SUPPRESS)
     return parser
 
@@ -174,10 +185,285 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# Local package install
+# --------------------------------------------------------------------------
+def _print_install_result(result: dict[str, Any]) -> None:
+    if result.get("dry_run"):
+        print(f"(dry-run) {result['name']} {result['version']}")
+        print("actions: " + _counts(result.get("actions") or {}))
+        for change in result.get("changes") or []:
+            reason = change.get("reason") or "content differs"
+            print(f"  {change['action']}: /{change['path']} ({reason})")
+        for row in result.get("etc") or []:
+            print(f"  /etc pending confirmation: /{row['path']} ({row.get('old')} -> {row.get('new')})")
+        for warning in result.get("warnings") or []:
+            print(f"  warning: {warning}")
+        return
+    print(f"installed {result['name']} {result['version']} (txn {result['txn']})")
+    print("actions: " + _counts(result.get("actions") or {}))
+    for warning in result.get("warnings") or []:
+        print(f"  warning: {warning}")
+
+
+def _install_local(paths: Paths, package: str, args: argparse.Namespace, json_mode: bool) -> int:
+    # ``--yes`` is the default: /etc conflicts keep the existing file, no prompt.
+    with exclusive(paths):
+        result = installer.install(
+            paths, package, yes=True, dry_run=args.dry_run, ask=None,
+            argv=["yuer", "install", package], progress=not json_mode,
+        )
+    if json_mode:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    _print_install_result(result)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Repository-backed install / update
+# --------------------------------------------------------------------------
+def _print_plan(plan: dict[str, Any], *, mode: str) -> None:
+    rows = plan.get("plan") or []
+    if "index_updated" in plan:
+        state = "updated" if plan["index_updated"] else "up to date"
+        print(f"repository: {plan['repo']} (index {state}, {plan.get('packages')} packages)")
+    else:
+        print(f"repository: {plan['repo']}")
+    if not rows:
+        print("everything up to date" if mode == "update" else "nothing to do")
+    else:
+        total = sum(int(row.get("size") or 0) for row in rows)
+        print(f"plan: {len(rows)} packages, {total} bytes")
+        for row in rows:
+            change = f"{row['from']} -> {row['to']}" if row.get("from") else f"new {row['to']}"
+            print(f"  {row['name']} {change}  {row['size']} B  {row['file']}")
+    for warning in plan.get("warnings") or []:
+        print(f"  warning: {warning}")
+    for item in plan.get("skipped") or []:
+        reason = item.get("reason")
+        if reason == "already up to date":
+            continue
+        print(f"  skip: {item.get('name')} ({reason})")
+
+
+def _run_repo_plan(
+    paths: Paths,
+    plan: dict[str, Any],
+    args: argparse.Namespace,
+    json_mode: bool,
+    *,
+    mode: str,
+    argv: list[str],
+    extra: dict[str, Any] | None = None,
+) -> int:
+    """Download and install a repository plan (caller holds the write lock)."""
+    rows = plan.get("plan") or []
+    base: dict[str, Any] = {
+        "dry_run": bool(args.dry_run),
+        "repo": plan["repo"],
+        "plan": [repolib.public_row(row) for row in rows],
+        "skipped": plan.get("skipped") or [],
+        "warnings": plan.get("warnings") or [],
+    }
+    if extra:
+        base.update(extra)
+
+    if args.dry_run:
+        if json_mode:
+            payload = {**base, "results": [], "installed": 0, "updated": 0}
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            _print_plan(plan, mode=mode)
+        return 0
+
+    if not rows:
+        if json_mode:
+            payload = {**base, "results": [], "installed": 0, "updated": 0}
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            _print_plan(plan, mode=mode)
+        return 0
+
+    if not json_mode:
+        for warning in plan.get("warnings") or []:
+            print(f"  warning: {warning}")
+
+    temp_dir = tempfile.mkdtemp(
+        prefix="yuer-update-" if mode == "update" else "yuer-install-"
+    )
+    results: list[dict[str, Any]] = []
+    installed_count = 0
+    upgraded_count = 0
+    try:
+        files = repolib.download_plan(
+            rows, plan["repo"], temp_dir, progress=not json_mode
+        )
+        for row, package_file in zip(rows, files):
+            result = installer.install(
+                paths, package_file, yes=True, dry_run=False, ask=None,
+                argv=argv, progress=not json_mode,
+            )
+            results.append(
+                {
+                    "name": row["name"],
+                    "from": row.get("from"),
+                    "to": row.get("to"),
+                    "result": result,
+                }
+            )
+            if row.get("from") is None:
+                installed_count += 1
+            else:
+                upgraded_count += 1
+            if not json_mode:
+                if row.get("from") is None:
+                    print(f"installed {row['name']} {row['to']} (txn {result.get('txn')})")
+                else:
+                    print(
+                        f"upgraded {row['name']} {row['from']} -> {row['to']}"
+                        f" (txn {result.get('txn')})"
+                    )
+                for warning in result.get("warnings") or []:
+                    print(f"  warning: {warning}")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    if json_mode:
+        payload = {
+            **base,
+            "results": results,
+            "installed": installed_count,
+            "updated": upgraded_count,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+    elif mode == "update":
+        print(f"updated {upgraded_count} packages, installed {installed_count} new packages")
+    else:
+        print(f"installed {installed_count} packages, upgraded {upgraded_count} packages")
+    return 0
+
+
+def _repo_install(paths: Paths, names: list[str], args: argparse.Namespace, json_mode: bool) -> int:
+    with exclusive(paths):
+        plan = repolib.build_plan(paths, names=names)
+        return _run_repo_plan(
+            paths, plan, args, json_mode,
+            mode="install", argv=["yuer", "install", *names],
+        )
+
+
+def _repo_update(paths: Paths, args: argparse.Namespace, json_mode: bool) -> int:
+    with exclusive(paths):
+        fetched = repolib.fetch_index(paths)
+        plan = repolib.build_plan(paths, names=None)
+        extra = {
+            "index_updated": bool(fetched.get("updated")),
+            "packages": fetched.get("packages"),
+            "generated_at": fetched.get("generated_at"),
+        }
+        plan["index_updated"] = extra["index_updated"]
+        plan["packages"] = extra["packages"]
+        return _run_repo_plan(
+            paths, plan, args, json_mode,
+            mode="update", argv=["yuer", "update"], extra=extra,
+        )
+
+
+# --------------------------------------------------------------------------
+# Search / list
+# --------------------------------------------------------------------------
+def _run_search(paths: Paths, pattern: str, json_mode: bool) -> int:
+    local = repolib.search_local(paths, pattern)
+    remote = None
+    remote_error = None
+    if repolib.repo_url(paths):
+        try:
+            remote = repolib.search_remote(paths, pattern)
+        except YuerError as exc:
+            remote_error = str(exc)
+    payload = {
+        "pattern": pattern,
+        "local": local,
+        "remote": remote,
+        "remote_error": remote_error,
+    }
+    if json_mode:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"local matches for {pattern!r}:")
+    if not local:
+        print("  (none)")
+    for item in local:
+        for path in item.get("paths") or []:
+            print(f"  {item.get('name')} {item.get('version')}: {path}")
+    if remote is not None:
+        print(f"repository matches for {pattern!r}:")
+        matches = remote.get("matches") or []
+        if not matches:
+            print("  (none)")
+        for match in matches:
+            for path in match.get("paths") or []:
+                print(f"  {match.get('name')} {match.get('version')}: {path}")
+        if remote.get("truncated"):
+            print("  (truncated)")
+    elif remote_error:
+        print(f"repository search unavailable: {remote_error}")
+    return 0
+
+
+def _run_list(paths: Paths, pattern: str, json_mode: bool) -> int:
+    rows = installer.listing(paths, pattern)
+    available_rows: list[dict[str, Any]] | None = None
+    repo_error: str | None = None
+    if pattern:
+        try:
+            available_rows = repolib.available(paths, pattern)
+        except YuerError as exc:
+            repo_error = str(exc)
+    if json_mode:
+        if pattern:
+            payload = {
+                "installed": rows,
+                "available": available_rows or [],
+            }
+            if repo_error:
+                payload["repo_error"] = repo_error
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("(no packages installed)")
+    else:
+        print(f"{'Name':<20} {'Version':<14} {'Files':>5}  Installed")
+        for row in rows:
+            print(
+                f"{row['name']:<20} {str(row.get('version') or ''):<14} "
+                f"{str(row.get('files_count') or 0):>5}  {row.get('installed_at') or ''}"
+            )
+    if pattern:
+        if available_rows is not None:
+            print("available in repository:")
+            if not available_rows:
+                print("  (none)")
+            for row in available_rows:
+                print(
+                    f"  {row['name']:<20} {str(row.get('version') or ''):<14} "
+                    f"{str(row.get('release') or ''):<3} {row.get('arch') or '':<10} "
+                    f"{row.get('size') or 0:>10} B  {row.get('file') or ''}"
+                )
+        elif repo_error:
+            print(f"available: ({repo_error})")
+    return 0
+
+
 def _run(args: argparse.Namespace, json_mode: bool) -> int:
     target = args.target
     if target is None:
-        raise UsageError("missing argument: give a <name-version> directory, or pack/install/remove/list")
+        raise UsageError(
+            "missing argument: give a <name-version> directory, or pack/install/remove/list/update/search"
+        )
     if target not in COMMANDS:
         return _pack(target, args, json_mode)
 
@@ -190,35 +476,24 @@ def _run(args: argparse.Namespace, json_mode: bool) -> int:
 
     if target == "install":
         if not args.rest:
-            raise UsageError("usage: yuer install <package> [--yes] [--dry-run]")
-        package = args.rest[0]
-        if not args.yes and not args.dry_run and not sys.stdin.isatty():
-            raise UsageError("non-interactive session requires --yes (/etc conflicts default to keep)")
-        ask = _ask_factory(sys.stdin.isatty() and not args.yes)
-        with exclusive(paths):
-            result = installer.install(
-                paths, package, yes=args.yes, dry_run=args.dry_run, ask=ask,
-                argv=["yuer", "install", package], progress=not json_mode,
-            )
-        if json_mode:
-            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-            return 0
-        if result.get("dry_run"):
-            print(f"(dry-run) {result['name']} {result['version']}")
-            print("actions: " + _counts(result.get("actions") or {}))
-            for change in result.get("changes") or []:
-                reason = change.get("reason") or "content differs"
-                print(f"  {change['action']}: /{change['path']} ({reason})")
-            for row in result.get("etc") or []:
-                print(f"  /etc pending confirmation: /{row['path']} ({row.get('old')} -> {row.get('new')})")
-            for warning in result.get("warnings") or []:
-                print(f"  warning: {warning}")
-            return 0
-        print(f"installed {result['name']} {result['version']} (txn {result['txn']})")
-        print("actions: " + _counts(result.get("actions") or {}))
-        for warning in result.get("warnings") or []:
-            print(f"  warning: {warning}")
-        return 0
+            raise UsageError("usage: yuer install <package|name>... [--dry-run]")
+        items = list(args.rest)
+        local = [item for item in items if "/" in item or item.endswith(".chun")]
+        if local and len(local) != len(items):
+            raise UsageError("cannot mix package names and .chun files in one install")
+        if local:
+            if len(items) > 1:
+                raise UsageError("yuer install accepts one local .chun file at a time")
+            return _install_local(paths, items[0], args, json_mode)
+        return _repo_install(paths, items, args, json_mode)
+
+    if target == "update":
+        return _repo_update(paths, args, json_mode)
+
+    if target == "search":
+        if not args.rest:
+            raise UsageError("usage: yuer search <pattern>")
+        return _run_search(paths, " ".join(args.rest), json_mode)
 
     if target == "remove":
         if not args.rest:
@@ -234,24 +509,13 @@ def _run(args: argparse.Namespace, json_mode: bool) -> int:
         print(f"removed {result['name']}, deleted {result['deleted']} files")
         for path in result.get("kept") or []:
             print(f"  kept: {path}")
+        for warning in result.get("warnings") or []:
+            print(f"  warning: {warning}")
         return 0
 
     if target == "list":
         pattern = args.rest[0] if args.rest else ""
-        rows = installer.listing(paths, pattern)
-        if json_mode:
-            print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
-            return 0
-        if not rows:
-            print("(no packages installed)")
-            return 0
-        print(f"{'Name':<20} {'Version':<14} {'Files':>5}  Installed")
-        for row in rows:
-            print(
-                f"{row['name']:<20} {str(row.get('version') or ''):<14} "
-                f"{str(row.get('files_count') or 0):>5}  {row.get('installed_at') or ''}"
-            )
-        return 0
+        return _run_list(paths, pattern, json_mode)
 
     raise YuerError(f"unknown command: {target}")
 

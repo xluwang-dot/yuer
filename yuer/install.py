@@ -969,6 +969,7 @@ def remove(
     entry = (db.get("packages") or {}).get(name)
     if entry is None:
         raise NotInstalled(f"{name} is not installed")
+    warnings = reverse_dependency_warnings(paths, name)
     journal = Journal(paths)
     audit = Audit(paths)
     txn = new_txn_id(paths, "remove", name)
@@ -1013,7 +1014,13 @@ def remove(
         db["audit_head"] = committed["hash"]
         _save_db(paths, db)
         state.commit()
-        return {"txn": txn, "name": name, "deleted": freed, "kept": kept}
+        return {
+            "txn": txn,
+            "name": name,
+            "deleted": freed,
+            "kept": kept,
+            "warnings": warnings,
+        }
     except BaseException:
         _rollback(paths, journal, txn)
         audit.append(txn, "remove", phase="abort", reason="rollback after failure")
@@ -1035,6 +1042,51 @@ def _archive_description(paths: Paths, name: str) -> str:
     if not isinstance(doc, dict):
         return ""
     return str(doc.get("description") or "")
+
+
+def reverse_dependency_warnings(paths: Paths, name: str) -> list[str]:
+    """Warn (never block) when other installed packages depend on ``name``.
+
+    The ledger v2 stores no dependency edges; the archived manifests are the
+    credential we scan instead (case-insensitive, same rule as
+    :func:`check_depends`).
+    """
+    from .core import version as versionlib
+
+    target = name.lower()
+    required: list[str] = []
+    optional: list[str] = []
+    db = _db(paths)
+    for other in sorted(db.get("packages") or {}):
+        if other == name:
+            continue
+        manifest_path = os.path.join(paths.manifests_dir, f"{other}.json")
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        depends = doc.get("depends") if isinstance(doc.get("depends"), dict) else {}
+        for kind, bucket in (("required", required), ("optional", optional)):
+            for spec in depends.get(kind) or []:
+                if not isinstance(spec, str):
+                    continue
+                dep_name, _op, _want = versionlib.parse(spec)
+                if dep_name.lower() == target:
+                    bucket.append(f"{other} ({spec})")
+    warnings: list[str] = []
+    if required:
+        warnings.append(
+            f"removing {name}, but these packages require it: " + ", ".join(required)
+        )
+    if optional:
+        warnings.append(
+            f"removing {name}, but these packages use it optionally: "
+            + ", ".join(optional)
+        )
+    return warnings
 
 
 def listing(paths: Paths, pattern: str = "") -> list[dict[str, Any]]:

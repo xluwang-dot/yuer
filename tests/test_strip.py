@@ -58,6 +58,27 @@ class StripTest(unittest.TestCase):
         self.assertEqual(report.la, 1)
         self.assertFalse(os.path.exists(la))
 
+    def test_la_symlink_removed_with_target(self) -> None:
+        # libtool installs ``libdemo.la -> libdemo16.la`` alongside the real
+        # ``libdemo16.la``; dropping only the file leaves a dangling link
+        # (libpng 1.6.58 hit this: install verification V4, 2026-12-24).
+        libdir = os.path.join(self.stage, "usr/lib")
+        os.makedirs(libdir, exist_ok=True)
+        target = os.path.join(libdir, "libdemo16.la")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("libdir='/usr/lib'\n")
+        link = os.path.join(libdir, "libdemo.la")
+        os.symlink("libdemo16.la", link)
+        # a symlink that is not a .la must stay untouched
+        other = os.path.join(libdir, "libdemo.so")
+        os.symlink("libdemo.so.16", other)
+
+        report = stripper.process(self.stage)
+        self.assertEqual(report.la, 2)
+        self.assertFalse(os.path.lexists(target))
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.islink(other))
+
     @unittest.skipUnless(HAVE_TOOLS, "requires binutils strip/objcopy")
     def test_elf_stripped_without_dbg(self) -> None:
         prog = self._add_elf()

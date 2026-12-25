@@ -112,6 +112,26 @@ def iter_regular_files(root: str):
             yield path
 
 
+def iter_la_entries(root: str):
+    """Every ``*.la`` entry: regular files **and** symlinks.
+
+    Libtool also installs compatibility links such as ``libpng.la ->
+    libpng16.la``. Deleting only the regular file leaves a dangling link
+    behind, which install verification rejects (V4) — so both go.
+    """
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))
+        ]
+        for name in filenames:
+            if not name.endswith(".la"):
+                continue
+            path = os.path.join(dirpath, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                continue
+            yield path
+
+
 def _run(argv: list[str]) -> bool:
     try:
         proc = subprocess.run(
@@ -278,13 +298,12 @@ def process(
     prog.close()
 
     if drop_la:
-        for path in iter_regular_files(stage):
-            if path.endswith(".la"):
-                try:
-                    os.unlink(path)
-                    report.la += 1
-                except OSError:
-                    report.failed.append(path)
+        for path in iter_la_entries(stage):
+            try:
+                os.unlink(path)
+                report.la += 1
+            except OSError:
+                report.failed.append(path)
 
     return report
 

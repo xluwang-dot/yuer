@@ -50,6 +50,12 @@ class NotInstalled(YuerError):
     code = 0
 
 
+class RepoError(YuerError):
+    """Repository access failed (missing/invalid index, network, unknown package)."""
+
+    code = 1
+
+
 class TreeSecurityError(UsageError):
     """The staging tree violates the landing whitelist (keeps core.tree's
     semantics)."""

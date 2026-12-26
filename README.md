@@ -53,6 +53,24 @@ dependencies locally. `--yes` is the default behaviour (non-interactive,
 
 Global options: `--stage DIR` / `--out DIR` / `--root DIR` / `--json`.
 
+## Hooks: actions, trigger checks, scripts (0.4.0)
+
+`manifest.json` `hooks.<phase>` entries are either whitelisted **actions** that
+yuer runs itself (`ldconfig`, `udev-reload`, `sysusers`, ...) or **trigger
+checks** (`user-exists:sshd`, `dir-exists:/var/lib/sshd`, `uid-eq:sshd:50`, ...).
+When a check is not satisfied, yuer prints the script shipped at
+`usr/share/yuer/actions/<pkg>/<phase>.sh` for the user to run — yuer never
+executes package scripts.
+
+- `preinstall` checks run before anything is written (failure aborts, exit 4);
+- `postinstall` checks run after commit (prompt only; install still succeeds;
+  `actions_required` in `--json`);
+- actions fail soft: a missing tool or a failing command is a warning (W);
+- packing: `yuer pack ... --preinstall "user-exists:sshd,dir-exists:/var/lib/sshd"`
+  and `--hooks "ldconfig,dir-exists:/run/sshd"`.
+
+Full convention: `docs/actions.md` (dev tree).
+
 ## Development
 
 ```sh

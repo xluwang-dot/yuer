@@ -426,7 +426,7 @@ def validate(doc: Any) -> list[str]:
                 problems.append(f"hooks.{phase} is not an array (may be empty)")
                 continue
             for action in actions:
-                problem = hookdefs.check(action, phase)
+                problem = hookdefs.validate_entry(action, phase)
                 if problem:
                     problems.append(problem)
 

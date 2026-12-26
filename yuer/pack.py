@@ -113,6 +113,7 @@ def build_manifest(
     depends_optional: Iterable[str] = (),
     hooks_postinstall: Iterable[str] = (),
     hooks_preremove: Iterable[str] = (),
+    hooks_preinstall: Iterable[str] | None = None,
     source: dict[str, str] | None = None,
 ) -> tuple[list[Member], dict[str, Any]]:
     """Security check + policy check + manifest construction; writes nothing."""
@@ -172,6 +173,7 @@ def build_manifest(
             depends_optional=depends_optional,
             hooks_postinstall=hooks_postinstall,
             hooks_preremove=hooks_preremove,
+            hooks_preinstall=hooks_preinstall,
             source=source,
         )
     except mf.ManifestError as exc:
@@ -194,6 +196,7 @@ def pack(
     depends_optional: Iterable[str] = (),
     hooks_postinstall: Iterable[str] = (),
     hooks_preremove: Iterable[str] = (),
+    hooks_preinstall: Iterable[str] | None = None,
     source: dict[str, str] | None = None,
     out_dir: str = ".",
     strip: bool = True,
@@ -230,6 +233,7 @@ def pack(
         depends_optional=depends_optional,
         hooks_postinstall=hooks_postinstall,
         hooks_preremove=hooks_preremove,
+        hooks_preinstall=hooks_preinstall,
         source=source,
     )
     out_dir = os.path.abspath(out_dir)

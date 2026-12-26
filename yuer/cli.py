@@ -32,7 +32,7 @@ from . import config
 from . import install as installer
 from . import pack as packer
 from . import repo as repolib
-from .core.errors import UsageError, YuerError
+from .core.errors import PreconditionError, UsageError, YuerError
 from .core.lock import LockBusy, exclusive
 from .core.paths import Paths
 
@@ -67,7 +67,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--optional-deps", dest="optional_deps", default=None,
                         help="optional dependencies, comma separated")
     parser.add_argument("--hooks", default=None,
-                        help="postinstall actions, comma separated, e.g. ldconfig,install-info")
+                        help="postinstall entries (actions and/or trigger checks), comma separated, e.g. ldconfig,dir-exists:/run/x")
+    parser.add_argument("--preinstall", default=None,
+                        help="preinstall trigger checks, comma separated, e.g. user-exists:sshd,dir-exists:/var/lib/sshd")
     parser.add_argument("--preremove", default=None,
                         help="preremove actions, comma separated, e.g. install-info-remove")
     parser.add_argument("--source-url", dest="source_url", default=None)
@@ -158,6 +160,7 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
         depends_optional=_csv(args.optional_deps),
         hooks_postinstall=_csv(args.hooks),
         hooks_preremove=_csv(args.preremove),
+        hooks_preinstall=_csv(args.preinstall) or None,
         source=_source(args),
     )
     report = reports[0] if reports else None
@@ -188,7 +191,64 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
 # --------------------------------------------------------------------------
 # Local package install
 # --------------------------------------------------------------------------
-def _print_install_result(result: dict[str, Any]) -> None:
+GREEN = "\x1b[32m"
+RESET = "\x1b[0m"
+
+
+def _paint_green(text: str) -> str:
+    try:
+        tty = sys.stderr.isatty()
+    except Exception:
+        tty = False
+    return f"{GREEN}{text}{RESET}" if tty else text
+
+
+def _print_action_required(
+    entries: list[dict[str, Any]], paths: Paths | None = None
+) -> None:
+    """Print the green prompt for unmet trigger checks (with the script text)."""
+    for entry in entries or []:
+        checks = entry.get("checks") or []
+        phase = entry.get("phase") or "?"
+        package = entry.get("package") or ""
+        script = entry.get("script")
+        lines = [f"[action required] {package + ' ' if package else ''}{phase} check not satisfied:"]
+        lines.extend(f"  - {check}" for check in checks)
+        lines.append("Run this once as root, then re-run the install command:")
+        if script:
+            lines.append(f"----- {script} -----")
+            text = entry.get("script_text")
+            if text is None and paths is not None:
+                try:
+                    with open(
+                        os.path.join(paths.root, script),
+                        encoding="utf-8",
+                        errors="replace",
+                    ) as handle:
+                        text = handle.read()
+                except OSError:
+                    text = None
+            if text is not None:
+                lines.append(text.rstrip("\n"))
+            lines.append("-" * (len(str(script)) + 12))
+        print(_paint_green("\n".join(lines)), file=sys.stderr)
+
+
+def _print_precondition(exc: PreconditionError) -> None:
+    _print_action_required(
+        [
+            {
+                "phase": exc.phase,
+                "package": exc.package,
+                "checks": exc.checks,
+                "script": exc.script,
+                "script_text": exc.script_text,
+            }
+        ]
+    )
+
+
+def _print_install_result(result: dict[str, Any], paths: Paths | None = None) -> None:
     if result.get("dry_run"):
         print(f"(dry-run) {result['name']} {result['version']}")
         print("actions: " + _counts(result.get("actions") or {}))
@@ -204,6 +264,7 @@ def _print_install_result(result: dict[str, Any]) -> None:
     print("actions: " + _counts(result.get("actions") or {}))
     for warning in result.get("warnings") or []:
         print(f"  warning: {warning}")
+    _print_action_required(result.get("actions_required") or [], paths)
 
 
 def _install_local(paths: Paths, package: str, args: argparse.Namespace, json_mode: bool) -> int:
@@ -216,7 +277,7 @@ def _install_local(paths: Paths, package: str, args: argparse.Namespace, json_mo
     if json_mode:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
-    _print_install_result(result)
+    _print_install_result(result, paths)
     return 0
 
 
@@ -271,7 +332,7 @@ def _run_repo_plan(
 
     if args.dry_run:
         if json_mode:
-            payload = {**base, "results": [], "installed": 0, "updated": 0}
+            payload = {**base, "results": [], "actions_required": [], "installed": 0, "updated": 0}
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         else:
             _print_plan(plan, mode=mode)
@@ -279,7 +340,7 @@ def _run_repo_plan(
 
     if not rows:
         if json_mode:
-            payload = {**base, "results": [], "installed": 0, "updated": 0}
+            payload = {**base, "results": [], "actions_required": [], "installed": 0, "updated": 0}
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         else:
             _print_plan(plan, mode=mode)
@@ -293,12 +354,16 @@ def _run_repo_plan(
         prefix="yuer-update-" if mode == "update" else "yuer-install-"
     )
     results: list[dict[str, Any]] = []
+    actions_required: list[dict[str, Any]] = []
     installed_count = 0
     upgraded_count = 0
     try:
         files = repolib.download_plan(
             rows, plan["repo"], temp_dir, progress=not json_mode
         )
+        # All preinstall trigger checks are evaluated before installing anything.
+        for package_file in files:
+            installer.preinstall_precheck(paths, package_file)
         for row, package_file in zip(rows, files):
             result = installer.install(
                 paths, package_file, yes=True, dry_run=False, ask=None,
@@ -312,6 +377,8 @@ def _run_repo_plan(
                     "result": result,
                 }
             )
+            for item in result.get("actions_required") or []:
+                actions_required.append({"package": row["name"], **item})
             if row.get("from") is None:
                 installed_count += 1
             else:
@@ -326,6 +393,7 @@ def _run_repo_plan(
                     )
                 for warning in result.get("warnings") or []:
                     print(f"  warning: {warning}")
+                _print_action_required(result.get("actions_required") or [], paths)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -333,6 +401,7 @@ def _run_repo_plan(
         payload = {
             **base,
             "results": results,
+            "actions_required": actions_required,
             "installed": installed_count,
             "updated": upgraded_count,
         }
@@ -535,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
     except (packer.PackError, config.ConfigError) as exc:
         print(f"yuer: {exc}", file=sys.stderr)
         return 2
+    except PreconditionError as exc:
+        _print_precondition(exc)
+        return int(getattr(exc, "code", 4))
     except YuerError as exc:
         print(f"yuer: {exc}", file=sys.stderr)
         return int(getattr(exc, "code", 1))

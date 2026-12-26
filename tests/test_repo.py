@@ -66,6 +66,7 @@ class RepoBase(unittest.TestCase):
         version: str,
         files: dict[str, bytes],
         depends: list[str] | None = None,
+        **kwargs,
     ) -> str:
         stage = make_stage(self.base, files)
         return packer.pack(
@@ -76,6 +77,7 @@ class RepoBase(unittest.TestCase):
             class_="port",
             depends_required=depends or [],
             depends_optional=[],
+            **kwargs,
         )
 
     def publish(
@@ -85,12 +87,14 @@ class RepoBase(unittest.TestCase):
         files: dict[str, bytes] | None = None,
         depends: list[str] | None = None,
         release: int = 1,
+        **kwargs,
     ) -> str:
         package = self.pack_local(
             name,
             version,
             files or {f"usr/bin/{name}": f"#!/bin/sh\necho {name} {version}\n".encode()},
             depends,
+            **kwargs,
         )
         current = os.path.join(self.repo_dir, "pkgs", "current")
         deprecated = os.path.join(self.repo_dir, "pkgs", "deprecated")
@@ -446,6 +450,25 @@ class CliRepoTests(RepoBase):
         ledger = read_ledger(self.paths.pkgdb)
         self.assertEqual(ledger["demo"]["version"], "1.1")
         self.assertEqual(ledger["libdemo"]["version"], "1.1")
+
+    def test_repo_install_preinstall_check_blocks_all(self) -> None:
+        self.publish(
+            "libdemo", "1.0", hooks_preinstall=["user-exists:libdemo"]
+        )
+        self.publish(
+            "demo",
+            "1.0",
+            files={"usr/bin/demo": b"#!/bin/sh\necho demo\n"},
+            depends=["libdemo>=1.0"],
+        )
+        self.assertEqual(self._cli("update")[0], 0)
+        rc, out, err = self._cli("install", "demo")
+        self.assertEqual(rc, 4)
+        self.assertIn("action required", err)
+        self.assertIn("user-exists:libdemo", err)
+        # Nothing was installed, not even the package without failing checks.
+        self.assertFalse(os.path.isfile(self.paths.pkgdb))
+        self.assertEqual(out, "")
 
     def test_install_requires_index_after_config_change(self) -> None:
         self.publish("demo", "1.0")

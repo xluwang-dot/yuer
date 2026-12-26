@@ -38,6 +38,27 @@ class InstallError(YuerError):
     code = 4
 
 
+class PreconditionError(InstallError):
+    """A preinstall hook check failed; nothing has been written to the system."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        package: str = "",
+        phase: str = "preinstall",
+        checks: list[str] | None = None,
+        script: str | None = None,
+        script_text: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.package = package
+        self.phase = phase
+        self.checks = list(checks or [])
+        self.script = script
+        self.script_text = script_text
+
+
 class NotReady(YuerError):
     code = 5
 

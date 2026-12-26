@@ -26,11 +26,20 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from . import hookrun
+from . import triggers
 from .core import chunfile
 from .core import ext as extlib
 from .core import manifest as mf
 from .core.audit import Audit
-from .core.errors import ConflictError, InstallError, NotInstalled, UsageError, VerifyFailed
+from .core.errors import (
+    ConflictError,
+    InstallError,
+    NotInstalled,
+    PreconditionError,
+    UsageError,
+    VerifyFailed,
+)
 from .core.journal import Journal
 from .core.jsonio import (
     atomic_copy,
@@ -909,6 +918,60 @@ def _restore_entry(paths: Paths, name: str, entry: dict[str, Any] | None) -> Non
 
 
 # --------------------------------------------------------------------------
+# Hook checks / actions (t0008)
+# --------------------------------------------------------------------------
+def _read_stage_script(stage: str, rel: str) -> str | None:
+    try:
+        with open(os.path.join(stage, rel), encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def preinstall_checks(paths: Paths, doc: dict[str, Any], stage: str) -> None:
+    """Evaluate ``hooks.preinstall`` checks before anything is written.
+
+    Failing checks abort the install with :class:`PreconditionError` carrying
+    the script text from the package stage (the user runs it, then retries).
+    """
+    entries = (doc.get("hooks") or {}).get("preinstall") or []
+    failures = triggers.evaluate(paths, entries, "preinstall")
+    if not failures:
+        return
+    pkg = str(doc.get("name") or "")
+    rel = triggers.script_path(pkg, "preinstall")
+    raise PreconditionError(
+        f"preinstall check failed for {pkg}: " + ", ".join(failures),
+        package=pkg,
+        phase="preinstall",
+        checks=failures,
+        script=rel,
+        script_text=_read_stage_script(stage, rel),
+    )
+
+
+def postinstall_required(paths: Paths, doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Checks still unsatisfied after install (they become user prompts)."""
+    entries = (doc.get("hooks") or {}).get("postinstall") or []
+    failures = triggers.evaluate(paths, entries, "postinstall")
+    if not failures:
+        return []
+    pkg = str(doc.get("name") or "")
+    rel = triggers.script_path(pkg, "postinstall")
+    script = rel if os.path.isfile(os.path.join(paths.root, rel)) else None
+    return [{"phase": "postinstall", "checks": failures, "script": script}]
+
+
+def preinstall_precheck(paths: Paths, package: str) -> None:
+    """Load a package only for its preinstall checks (multi-package flows)."""
+    doc, _members, stage, _ext, _raw = load_package(package)
+    try:
+        preinstall_checks(paths, doc, stage)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
 # Public entry points
 # --------------------------------------------------------------------------
 def install(
@@ -924,6 +987,7 @@ def install(
     doc, members, stage, _ext, manifest_raw = load_package(package, progress=progress)
     try:
         check_depends(paths, doc)
+        preinstall_checks(paths, doc, stage)
         db = _db(paths)
         old_entry = db.get("packages", {}).get(doc["name"])
         plan = build_plan(
@@ -951,10 +1015,15 @@ def install(
                 "warnings": plan.warnings,
             }
         ensure_ledger(paths)
-        return execute(
+        result = execute(
             paths, plan, doc, manifest_raw=manifest_raw, argv=argv or [],
             progress=progress,
         )
+        action_warnings = hookrun.run_actions(paths, doc, "postinstall")
+        if action_warnings:
+            result["warnings"] = list(result.get("warnings") or []) + action_warnings
+        result["actions_required"] = postinstall_required(paths, doc)
+        return result
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -970,6 +1039,9 @@ def remove(
     if entry is None:
         raise NotInstalled(f"{name} is not installed")
     warnings = reverse_dependency_warnings(paths, name)
+    archived = _archived_manifest(paths, name)
+    if archived is not None:
+        warnings.extend(hookrun.run_actions(paths, archived, "preremove"))
     journal = Journal(paths)
     audit = Audit(paths)
     txn = new_txn_id(paths, "remove", name)
@@ -1028,9 +1100,8 @@ def remove(
         raise
 
 
-def _archive_description(paths: Paths, name: str) -> str:
-    """Read the description from the archived manifest (ledger v2 stores no
-    semantics); empty when absent."""
+def _archived_manifest(paths: Paths, name: str) -> dict[str, Any] | None:
+    """Read the verbatim manifest.json archived at install time (credential)."""
     try:
         with open(
             os.path.join(paths.manifests_dir, f"{name}.json"),
@@ -1038,8 +1109,15 @@ def _archive_description(paths: Paths, name: str) -> str:
         ) as fh:
             doc = json.load(fh)
     except (OSError, ValueError):
-        return ""
-    if not isinstance(doc, dict):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _archive_description(paths: Paths, name: str) -> str:
+    """Read the description from the archived manifest (ledger v2 stores no
+    semantics); empty when absent."""
+    doc = _archived_manifest(paths, name)
+    if doc is None:
         return ""
     return str(doc.get("description") or "")
 

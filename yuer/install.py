@@ -22,8 +22,10 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -944,25 +946,83 @@ def _read_root_script(paths: Paths, rel: str) -> str | None:
         return None
 
 
-def _run_hook_script(paths: Paths, script_path: str) -> tuple[bool, str]:
+HOOK_SCRIPT_TIMEOUT = 300.0
+
+
+def _run_script(
+    script_path: str,
+    timeout: float = HOOK_SCRIPT_TIMEOUT,
+    label: str | None = None,
+) -> tuple[bool, str]:
+    """Run ``/bin/sh <script>`` and stream its output live to stderr.
+
+    Output is forwarded chunk by chunk (unbuffered, so ``echo -n`` progress
+    lines show up too); the last non-empty line is kept for the error message.
+    On timeout the script is killed; on Ctrl-C it is killed and the
+    ``KeyboardInterrupt`` propagates. ``label`` is what gets announced before
+    running (defaults to ``script_path``; the temporary stage path is hidden).
+    """
+    print(f"running {label or script_path} ...", file=sys.stderr, flush=True)
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", script_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+    except OSError as exc:
+        return False, str(exc)
+    last: list[str] = []
+    partial = b""
+
+    def _pump() -> None:
+        nonlocal partial
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            sys.stderr.write(chunk.decode("utf-8", "replace"))
+            sys.stderr.flush()
+            data = partial + chunk
+            lines = data.replace(b"\r", b"\n").split(b"\n")
+            partial = lines.pop()
+            for line in lines:
+                text = line.decode("utf-8", "replace").strip()
+                if text:
+                    last.append(text[-200:])
+        text = partial.decode("utf-8", "replace").strip()
+        if text:
+            last.append(text[-200:])
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        reader.join(timeout=1)
+        return False, f"timed out after {timeout:g}s"
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    reader.join(timeout=1)
+    if code != 0:
+        tail = last[-1] if last else ""
+        return False, f"exit {code}" + (f": {tail}" if tail else "")
+    return True, ""
+
+
+def _run_hook_script(
+    paths: Paths, script_path: str, label: str | None = None
+) -> tuple[bool, str]:
     """Run a package script after the user explicitly chose ``Y`` (run)."""
     if paths.root != "/":
         return False, "--root is not / (script execution disabled)"
-    try:
-        proc = subprocess.run(
-            ["/bin/sh", script_path],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, str(exc)
-    if proc.returncode != 0:
-        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
-        tail = lines[-1][:200] if lines else ""
-        return False, f"exit {proc.returncode}" + (f": {tail}" if tail else "")
-    return True, ""
+    return _run_script(script_path, label=label)
 
 
 def _check_entries(doc: dict[str, Any], phase: str) -> list[str]:
@@ -1011,7 +1071,7 @@ def preinstall_checks(
         warnings.append(f"preinstall script ignored by user: {pkg} ({rel})")
         return warnings
     if choice == "run":
-        ok, message = _run_hook_script(paths, stage_path)
+        ok, message = _run_hook_script(paths, stage_path, label=rel)
         if not ok:
             raise InstallError(f"preinstall script failed for {pkg}: {message} ({rel})")
         remaining = triggers.evaluate(paths, entries, "preinstall")
@@ -1068,7 +1128,7 @@ def postinstall_checks(
     allow_run = paths.root == "/"
     choice = prompt("postinstall", pkg, failures, rel, text, allow_run)
     if choice == "run":
-        ok, message = _run_hook_script(paths, full)
+        ok, message = _run_hook_script(paths, full, label=rel)
         if ok:
             return [], warnings
         warnings.append(f"postinstall script failed for {pkg}: {message} ({rel})")
@@ -1188,7 +1248,7 @@ def remove(
         if choice == "abort":
             raise UsageError(f"removal of {name} aborted by user at preremove")
         if choice == "run":
-            ok, message = _run_hook_script(paths, pre_path)
+            ok, message = _run_hook_script(paths, pre_path, label=pre_rel)
             if not ok:
                 warnings.append(
                     f"preremove script failed for {name}: {message} ({pre_rel})"

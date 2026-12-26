@@ -68,12 +68,16 @@ executes package scripts.
 - `postinstall` runs after commit; the prompt offers `I` ignore (default) /
   `Y` run the script; the install still succeeds and `--json` carries
   `actions_required` when unanswered;
-- `Y` runs the shown script with `/bin/sh` (only when `--root /`); non-interactive
-  sessions never run scripts (preinstall falls back to N, exit 4);
+- `Y` runs the shown script with `/bin/sh` (only when `--root /`), printing
+  `running <script> ...` and streaming the script's output live to stderr
+  (300s timeout; Ctrl-C kills the script); non-interactive sessions never run
+  scripts (preinstall falls back to N, exit 4);
 - `preremove` scripts are prompted the same way before removal (I/Y/N);
 - actions fail soft: a missing tool or a failing command is a warning (W);
 - packing: `yuer pack ... --preinstall "user-exists:sshd,dir-exists:/var/lib/sshd"`
-  and `--hooks "ldconfig,dir-exists:/run/sshd"`.
+  and `--hooks "ldconfig,dir-exists:/run/sshd"`;
+  `--release 26122601` sets the integer release (`YYMMDDNN`: 2026-12-26 #1),
+  so a same-version repack is recognized by `yuer update` (default `1`).
 
 Full convention: `docs/actions.md` (dev tree).
 

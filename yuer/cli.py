@@ -72,6 +72,8 @@ def _parser() -> argparse.ArgumentParser:
                         help="preinstall trigger checks, comma separated, e.g. user-exists:sshd,dir-exists:/var/lib/sshd")
     parser.add_argument("--preremove", default=None,
                         help="preremove actions, comma separated, e.g. install-info-remove")
+    parser.add_argument("--release", type=int, default=1,
+                        help="package release count, e.g. 26122601 (2026-12-26 #1)")
     parser.add_argument("--source-url", dest="source_url", default=None)
     parser.add_argument("--source-sha256", dest="source_sha256", default=None)
     parser.add_argument("target", nargs="?",
@@ -150,6 +152,7 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
         path,
         name=name,
         version=version,
+        release=args.release,
         out_dir=args.out,
         strip=not args.no_strip,
         keep_debug=args.keep_debug,

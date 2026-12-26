@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -11,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 
+from yuer import cli
 from yuer.core import manifest as mf
 from yuer.pack import PackError, pack
 
@@ -438,6 +441,62 @@ class ExtMemberTests(unittest.TestCase):
         os.mkdir(path)
         with self.assertRaises(PackError):
             self._pack()
+
+
+class CliReleaseTest(unittest.TestCase):
+    """``pack --release`` (t0010): YYMMDDNN release count from the CLI."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = self._tmp.name
+        self.stage_root = os.path.join(self.base, "stage")
+        self.stage = os.path.join(self.stage_root, "demo-1.0")
+        os.makedirs(os.path.join(self.stage, "usr/bin"))
+        target = os.path.join(self.stage, "usr/bin/demo")
+        with open(target, "wb") as fh:
+            fh.write(b"#!/bin/sh\necho demo\n")
+        os.chmod(target, 0o755)
+        self.out = os.path.join(self.base, "out")
+        os.makedirs(self.out)
+
+    def _cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main([
+                "--stage", self.stage_root,
+                "--out", self.out,
+                "--class", "port",
+                *argv,
+                "demo-1.0",
+            ])
+        return rc, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def _manifest(path: str) -> dict:
+        with chunfile.open_archive(path) as archive:
+            member = archive.getmember("manifest.json")
+            return json.loads(archive.extractfile(member).read().decode("utf-8"))
+
+    def test_release_flag_sets_filename_and_manifest(self) -> None:
+        rc, out, err = self._cli("--release", "26122601")
+        self.assertEqual(rc, 0, err)
+        target = os.path.join(self.out, f"demo-1.0-26122601.{mf.arch_name()}.chun")
+        self.assertTrue(os.path.isfile(target), out)
+        self.assertEqual(self._manifest(target)["release"], 26122601)
+
+    def test_default_release_is_one(self) -> None:
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, err)
+        target = os.path.join(self.out, f"demo-1.0-1.{mf.arch_name()}.chun")
+        self.assertTrue(os.path.isfile(target), out)
+        self.assertEqual(self._manifest(target)["release"], 1)
+
+    def test_release_must_be_positive(self) -> None:
+        for bad in ("0", "-1"):
+            with self.subTest(bad=bad):
+                rc, _out, _err = self._cli("--release", bad)
+                self.assertNotEqual(rc, 0)
 
 
 if __name__ == "__main__":

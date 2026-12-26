@@ -687,6 +687,76 @@ class ScriptPromptTests(Base):
         self.assertIn("default I", err)
 
 
+class RunScriptTests(unittest.TestCase):
+    """Hook script execution streams output live to stderr."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="yuer-run-")
+        self.addCleanup(self._tmp.cleanup)
+
+    def _script(self, body: str) -> str:
+        path = os.path.join(self._tmp.name, "hook.sh")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n" + body + "\n")
+        return path
+
+    def _run(self, script: str, timeout: float = 10.0):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok, message = installer._run_script(script, timeout=timeout)
+        return ok, message, err.getvalue()
+
+    def test_streams_output_to_stderr(self) -> None:
+        script = self._script("printf 'Checking... '\nsleep 0.05\nprintf 'done\\n'")
+        ok, message, err = self._run(script)
+        self.assertTrue(ok, message)
+        self.assertIn("running " + script, err)
+        self.assertIn("Checking... done", err)
+
+    def test_label_is_announced_instead_of_stage_path(self) -> None:
+        script = self._script("true")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok, _message = installer._run_script(
+                script, label="usr/share/yuer/actions/demo/postinstall.sh"
+            )
+        self.assertTrue(ok)
+        self.assertIn("running usr/share/yuer/actions/demo/postinstall.sh ...", err.getvalue())
+
+    def test_failure_reports_exit_and_tail(self) -> None:
+        script = self._script("echo out\necho bad >&2\nexit 3")
+        ok, message, err = self._run(script)
+        self.assertFalse(ok)
+        self.assertEqual(message, "exit 3: bad")
+        self.assertIn("out", err)
+        self.assertIn("bad", err)
+
+    def test_timeout_kills_script(self) -> None:
+        script = self._script("echo start\nsleep 5")
+        ok, message, err = self._run(script, timeout=0.3)
+        self.assertFalse(ok)
+        self.assertEqual(message, "timed out after 0.3s")
+        self.assertIn("start", err)
+
+    def test_run_hook_script_requires_real_root(self) -> None:
+        script = self._script("exit 9")
+        paths = Paths(root=self._tmp.name)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ok, message = installer._run_hook_script(paths, script)
+        self.assertFalse(ok)
+        self.assertIn("--root is not /", message)
+
+    def test_run_hook_script_delegates_when_root(self) -> None:
+        paths = Paths(root="/")
+        with mock.patch.object(
+            installer, "_run_script", return_value=(True, "")
+        ) as run:
+            ok, message = installer._run_hook_script(paths, "/tmp/x.sh")
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+        run.assert_called_once_with("/tmp/x.sh", label=None)
+
+
 class GreenPromptTests(unittest.TestCase):
     def test_green_only_on_tty(self) -> None:
         class Fake(io.StringIO):

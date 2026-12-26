@@ -248,6 +248,75 @@ def _print_precondition(exc: PreconditionError) -> None:
     )
 
 
+def _interactive(json_mode: bool) -> bool:
+    if json_mode:
+        return False
+    try:
+        return bool(sys.stdin.isatty())
+    except Exception:
+        return False
+
+
+def _script_prompt(paths: Paths):
+    """Interactive I/Y/N prompt for hook scripts (t0009)."""
+
+    def ask(
+        phase: str,
+        package: str,
+        checks: list[str],
+        script: str | None,
+        script_text: str | None,
+        allow_run: bool,
+    ) -> str:
+        _print_action_required(
+            [
+                {
+                    "phase": phase,
+                    "package": package,
+                    "checks": checks,
+                    "script": script,
+                    "script_text": script_text,
+                }
+            ]
+        )
+        can_run = bool(allow_run and script)
+        if phase == "postinstall":
+            options = (
+                "[I] ignore" + ("  [Y] run script" if can_run else "") + "  (default I)"
+            )
+            default = "ignore"
+        else:
+            options = (
+                "[I] ignore"
+                + ("  [Y] run script" if can_run else "")
+                + "  [N] exit  (default N)"
+            )
+            default = "abort"
+        while True:
+            print(
+                _paint_green(f"Choose: {options} > "),
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                raw = input()
+            except EOFError:
+                return default
+            choice = raw.strip().upper()
+            if not choice:
+                return default
+            if choice == "I":
+                return "ignore"
+            if choice == "Y" and can_run:
+                return "run"
+            if choice == "N" and phase != "postinstall":
+                return "abort"
+            print("invalid choice", file=sys.stderr)
+
+    return ask
+
+
 def _print_install_result(result: dict[str, Any], paths: Paths | None = None) -> None:
     if result.get("dry_run"):
         print(f"(dry-run) {result['name']} {result['version']}")
@@ -269,10 +338,12 @@ def _print_install_result(result: dict[str, Any], paths: Paths | None = None) ->
 
 def _install_local(paths: Paths, package: str, args: argparse.Namespace, json_mode: bool) -> int:
     # ``--yes`` is the default: /etc conflicts keep the existing file, no prompt.
+    prompt = _script_prompt(paths) if _interactive(json_mode) else None
     with exclusive(paths):
         result = installer.install(
             paths, package, yes=True, dry_run=args.dry_run, ask=None,
             argv=["yuer", "install", package], progress=not json_mode,
+            script_prompt=prompt,
         )
     if json_mode:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
@@ -361,13 +432,23 @@ def _run_repo_plan(
         files = repolib.download_plan(
             rows, plan["repo"], temp_dir, progress=not json_mode
         )
+        prompt = _script_prompt(paths) if _interactive(json_mode) else None
         # All preinstall trigger checks are evaluated before installing anything.
+        pre_warnings: list[str] = []
         for package_file in files:
-            installer.preinstall_precheck(paths, package_file)
+            pre_warnings.extend(
+                installer.preinstall_precheck(paths, package_file, prompt=prompt)
+            )
+        if pre_warnings:
+            base["warnings"] = list(base.get("warnings") or []) + pre_warnings
+            if not json_mode:
+                for warning in pre_warnings:
+                    print(f"  warning: {warning}")
         for row, package_file in zip(rows, files):
             result = installer.install(
                 paths, package_file, yes=True, dry_run=False, ask=None,
                 argv=argv, progress=not json_mode,
+                script_prompt=prompt, preinstall_checked=True,
             )
             results.append(
                 {
@@ -567,10 +648,12 @@ def _run(args: argparse.Namespace, json_mode: bool) -> int:
     if target == "remove":
         if not args.rest:
             raise UsageError("usage: yuer remove <name>")
+        prompt = _script_prompt(paths) if _interactive(json_mode) else None
         with exclusive(paths):
             result = installer.remove(
                 paths, args.rest[0],
                 argv=["yuer", "remove", args.rest[0]],
+                script_prompt=prompt,
             )
         if json_mode:
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
@@ -605,7 +688,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"yuer: {exc}", file=sys.stderr)
         return 2
     except PreconditionError as exc:
-        _print_precondition(exc)
+        if getattr(exc, "prompted", False):
+            print(f"yuer: {exc}", file=sys.stderr)
+        else:
+            _print_precondition(exc)
         return int(getattr(exc, "code", 4))
     except YuerError as exc:
         print(f"yuer: {exc}", file=sys.stderr)

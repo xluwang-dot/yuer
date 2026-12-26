@@ -50,6 +50,7 @@ class PreconditionError(InstallError):
         checks: list[str] | None = None,
         script: str | None = None,
         script_text: str | None = None,
+        prompted: bool = False,
     ) -> None:
         super().__init__(message)
         self.package = package
@@ -57,6 +58,7 @@ class PreconditionError(InstallError):
         self.checks = list(checks or [])
         self.script = script
         self.script_text = script_text
+        self.prompted = prompted
 
 
 class NotReady(YuerError):

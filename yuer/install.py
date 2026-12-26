@@ -21,6 +21,7 @@ import lzma
 import os
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from . import hookrun
 from . import triggers
 from .core import chunfile
 from .core import ext as extlib
+from .core import hooks as hookdefs
 from .core import manifest as mf
 from .core.audit import Audit
 from .core.errors import (
@@ -918,8 +920,12 @@ def _restore_entry(paths: Paths, name: str, entry: dict[str, Any] | None) -> Non
 
 
 # --------------------------------------------------------------------------
-# Hook checks / actions (t0008)
+# Hook checks / actions (t0008; interactive I/Y/N prompt in t0009)
 # --------------------------------------------------------------------------
+# (phase, package, failed_checks, script, script_text, allow_run) -> choice
+ScriptPrompt = Callable[[str, str, list[str], "str | None", "str | None", bool], str]
+
+
 def _read_stage_script(stage: str, rel: str) -> str | None:
     try:
         with open(os.path.join(stage, rel), encoding="utf-8", errors="replace") as fh:
@@ -928,45 +934,156 @@ def _read_stage_script(stage: str, rel: str) -> str | None:
         return None
 
 
-def preinstall_checks(paths: Paths, doc: dict[str, Any], stage: str) -> None:
+def _read_root_script(paths: Paths, rel: str) -> str | None:
+    try:
+        with open(
+            os.path.join(paths.root, rel), encoding="utf-8", errors="replace"
+        ) as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _run_hook_script(paths: Paths, script_path: str) -> tuple[bool, str]:
+    """Run a package script after the user explicitly chose ``Y`` (run)."""
+    if paths.root != "/":
+        return False, "--root is not / (script execution disabled)"
+    try:
+        proc = subprocess.run(
+            ["/bin/sh", script_path],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        tail = lines[-1][:200] if lines else ""
+        return False, f"exit {proc.returncode}" + (f": {tail}" if tail else "")
+    return True, ""
+
+
+def _check_entries(doc: dict[str, Any], phase: str) -> list[str]:
+    entries = (doc.get("hooks") or {}).get(phase) or []
+    return [entry for entry in entries if isinstance(entry, str)]
+
+
+def preinstall_checks(
+    paths: Paths,
+    doc: dict[str, Any],
+    stage: str,
+    prompt: ScriptPrompt | None = None,
+) -> list[str]:
     """Evaluate ``hooks.preinstall`` checks before anything is written.
 
-    Failing checks abort the install with :class:`PreconditionError` carrying
-    the script text from the package stage (the user runs it, then retries).
+    A prompt is raised when a check fails, or when the phase has no checks but
+    the package ships ``usr/share/yuer/actions/<pkg>/preinstall.sh``. Without a
+    prompt callback (non-interactive, dry-run) this raises
+    :class:`PreconditionError`. Returns warnings (e.g. ignored script).
     """
-    entries = (doc.get("hooks") or {}).get("preinstall") or []
+    warnings: list[str] = []
+    entries = _check_entries(doc, "preinstall")
+    has_checks = any(hookdefs.is_check(entry) for entry in entries)
     failures = triggers.evaluate(paths, entries, "preinstall")
-    if not failures:
-        return
     pkg = str(doc.get("name") or "")
     rel = triggers.script_path(pkg, "preinstall")
+    stage_path = os.path.join(stage, rel)
+    has_script = os.path.isfile(stage_path)
+    need_prompt = (has_checks and bool(failures)) or (not has_checks and has_script)
+    if not need_prompt:
+        return warnings
+    text = _read_stage_script(stage, rel) if has_script else None
+    if not has_script or prompt is None:
+        raise PreconditionError(
+            f"preinstall check failed for {pkg}: "
+            + (", ".join(failures) if failures else f"script required ({rel})"),
+            package=pkg,
+            phase="preinstall",
+            checks=failures,
+            script=rel if has_script else None,
+            script_text=text,
+        )
+    allow_run = paths.root == "/"
+    choice = prompt("preinstall", pkg, failures, rel, text, allow_run)
+    if choice == "ignore":
+        warnings.append(f"preinstall script ignored by user: {pkg} ({rel})")
+        return warnings
+    if choice == "run":
+        ok, message = _run_hook_script(paths, stage_path)
+        if not ok:
+            raise InstallError(f"preinstall script failed for {pkg}: {message} ({rel})")
+        remaining = triggers.evaluate(paths, entries, "preinstall")
+        if remaining:
+            raise PreconditionError(
+                f"preinstall script did not satisfy checks for {pkg}: "
+                + ", ".join(remaining),
+                package=pkg,
+                phase="preinstall",
+                checks=remaining,
+                script=rel,
+                script_text=text,
+                prompted=True,
+            )
+        return warnings
+    # abort (default)
     raise PreconditionError(
-        f"preinstall check failed for {pkg}: " + ", ".join(failures),
+        f"preinstall aborted by user: {pkg}",
         package=pkg,
         phase="preinstall",
         checks=failures,
         script=rel,
-        script_text=_read_stage_script(stage, rel),
+        script_text=text,
+        prompted=True,
     )
 
 
-def postinstall_required(paths: Paths, doc: dict[str, Any]) -> list[dict[str, Any]]:
-    """Checks still unsatisfied after install (they become user prompts)."""
-    entries = (doc.get("hooks") or {}).get("postinstall") or []
+def postinstall_checks(
+    paths: Paths,
+    doc: dict[str, Any],
+    prompt: ScriptPrompt | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Post-install checks/script: returns ``(actions_required, warnings)``.
+
+    With a prompt callback the user chooses I/Y; without one the unmet checks
+    are returned as ``actions_required`` (printed by the CLI).
+    """
+    warnings: list[str] = []
+    entries = _check_entries(doc, "postinstall")
+    has_checks = any(hookdefs.is_check(entry) for entry in entries)
     failures = triggers.evaluate(paths, entries, "postinstall")
-    if not failures:
-        return []
     pkg = str(doc.get("name") or "")
     rel = triggers.script_path(pkg, "postinstall")
-    script = rel if os.path.isfile(os.path.join(paths.root, rel)) else None
-    return [{"phase": "postinstall", "checks": failures, "script": script}]
+    full = os.path.join(paths.root, rel)
+    has_script = os.path.isfile(full)
+    need_prompt = (has_checks and bool(failures)) or (not has_checks and has_script)
+    if not need_prompt:
+        return [], warnings
+    script = rel if has_script else None
+    required = [{"phase": "postinstall", "checks": failures, "script": script}]
+    if not has_script or prompt is None:
+        return required, warnings
+    text = _read_root_script(paths, rel)
+    allow_run = paths.root == "/"
+    choice = prompt("postinstall", pkg, failures, rel, text, allow_run)
+    if choice == "run":
+        ok, message = _run_hook_script(paths, full)
+        if ok:
+            return [], warnings
+        warnings.append(f"postinstall script failed for {pkg}: {message} ({rel})")
+        return required, warnings
+    warnings.append(f"postinstall script ignored by user: {pkg} ({rel})")
+    return [], warnings
 
 
-def preinstall_precheck(paths: Paths, package: str) -> None:
+def preinstall_precheck(
+    paths: Paths, package: str, prompt: ScriptPrompt | None = None
+) -> list[str]:
     """Load a package only for its preinstall checks (multi-package flows)."""
     doc, _members, stage, _ext, _raw = load_package(package)
     try:
-        preinstall_checks(paths, doc, stage)
+        return preinstall_checks(paths, doc, stage, prompt)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -983,11 +1100,17 @@ def install(
     ask: Ask | None = None,
     argv: list[str] | None = None,
     progress: bool = False,
+    script_prompt: ScriptPrompt | None = None,
+    preinstall_checked: bool = False,
 ) -> dict[str, Any]:
     doc, members, stage, _ext, manifest_raw = load_package(package, progress=progress)
     try:
         check_depends(paths, doc)
-        preinstall_checks(paths, doc, stage)
+        pre_warnings: list[str] = []
+        if not preinstall_checked:
+            pre_warnings = preinstall_checks(
+                paths, doc, stage, None if dry_run else script_prompt
+            )
         db = _db(paths)
         old_entry = db.get("packages", {}).get(doc["name"])
         plan = build_plan(
@@ -998,6 +1121,7 @@ def install(
             progress=progress,
         )
         plan.warnings.extend(optional_depends_warnings(paths, doc))
+        plan.warnings.extend(pre_warnings)
         if dry_run:
             return {
                 "dry_run": True,
@@ -1020,9 +1144,11 @@ def install(
             progress=progress,
         )
         action_warnings = hookrun.run_actions(paths, doc, "postinstall")
-        if action_warnings:
-            result["warnings"] = list(result.get("warnings") or []) + action_warnings
-        result["actions_required"] = postinstall_required(paths, doc)
+        required, post_warnings = postinstall_checks(paths, doc, script_prompt)
+        result["warnings"] = (
+            list(result.get("warnings") or []) + action_warnings + post_warnings
+        )
+        result["actions_required"] = required
         return result
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -1033,6 +1159,7 @@ def remove(
     name: str,
     *,
     argv: list[str] | None = None,
+    script_prompt: ScriptPrompt | None = None,
 ) -> dict[str, Any]:
     db = _db(paths)
     entry = (db.get("packages") or {}).get(name)
@@ -1042,6 +1169,32 @@ def remove(
     archived = _archived_manifest(paths, name)
     if archived is not None:
         warnings.extend(hookrun.run_actions(paths, archived, "preremove"))
+    pre_rel = triggers.script_path(name, "preremove")
+    pre_path = os.path.join(paths.root, pre_rel)
+    if os.path.isfile(pre_path):
+        pre_text = _read_root_script(paths, pre_rel)
+        if script_prompt is None:
+            raise PreconditionError(
+                f"preremove script required for {name}",
+                package=name,
+                phase="preremove",
+                checks=[],
+                script=pre_rel,
+                script_text=pre_text,
+            )
+        choice = script_prompt(
+            "preremove", name, [], pre_rel, pre_text, paths.root == "/"
+        )
+        if choice == "abort":
+            raise UsageError(f"removal of {name} aborted by user at preremove")
+        if choice == "run":
+            ok, message = _run_hook_script(paths, pre_path)
+            if not ok:
+                warnings.append(
+                    f"preremove script failed for {name}: {message} ({pre_rel})"
+                )
+        else:
+            warnings.append(f"preremove script ignored by user: {name} ({pre_rel})")
     journal = Journal(paths)
     audit = Audit(paths)
     txn = new_txn_id(paths, "remove", name)

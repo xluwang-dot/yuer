@@ -14,7 +14,7 @@ from unittest import mock
 from yuer import cli, hookrun, pack as packer, triggers
 from yuer import install as installer
 from yuer.core import chunfile, hooks, manifest as mf
-from yuer.core.errors import PreconditionError
+from yuer.core.errors import InstallError, PreconditionError, UsageError
 from yuer.core.paths import Paths
 
 
@@ -418,6 +418,273 @@ class HookRunTests(Base):
                 self.paths, {"hooks": {"postinstall": ["sysusers"]}}, "postinstall"
             )
         self.assertIn("systemd-sysusers not found", warnings[0])
+
+
+
+
+class ScriptPromptTests(Base):
+    """t0009: interactive I/Y/N prompt for hook scripts."""
+
+    def _pre_package(self) -> str:
+        return self.pack(
+            "demo",
+            "1.0",
+            {
+                "usr/bin/demo": b"d",
+                "usr/share/yuer/actions/demo/preinstall.sh": b"#!/bin/sh\necho pre\n",
+            },
+            hooks_preinstall=["user-exists:demo"],
+        )
+
+    def _post_package(self) -> str:
+        return self.pack(
+            "demo",
+            "1.0",
+            {
+                "usr/bin/demo": b"d",
+                "usr/share/yuer/actions/demo/postinstall.sh": b"#!/bin/sh\necho post\n",
+            },
+            hooks_postinstall=["file-exists:/run/demo"],
+        )
+
+    def test_preinstall_ignore_continues(self) -> None:
+        package = self._pre_package()
+        calls = []
+
+        def prompt(phase, pkg, checks, script, text, allow_run):
+            calls.append((phase, pkg, checks, script, text, allow_run))
+            return "ignore"
+
+        result = installer.install(self.paths, package, script_prompt=prompt)
+        self.assertEqual(calls[0][0], "preinstall")
+        self.assertEqual(calls[0][2], ["user-exists:demo"])
+        self.assertEqual(calls[0][3], "usr/share/yuer/actions/demo/preinstall.sh")
+        self.assertIn("echo pre", calls[0][4] or "")
+        self.assertFalse(calls[0][5])  # --root is not / -> Y not allowed
+        self.assertIn(
+            "preinstall script ignored by user",
+            " ".join(result["warnings"]),
+        )
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "usr/bin/demo")))
+
+    def test_preinstall_abort(self) -> None:
+        package = self._pre_package()
+        with self.assertRaises(PreconditionError) as caught:
+            installer.install(self.paths, package, script_prompt=lambda *a: "abort")
+        self.assertTrue(caught.exception.prompted)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "usr/bin/demo")))
+
+    def test_preinstall_run_success(self) -> None:
+        package = self._pre_package()
+
+        def prompt(phase, pkg, checks, script, text, allow_run):
+            # Simulate the script creating the user under the target root.
+            self.write_root_file("etc/passwd", "demo:x:1000:1000::/home/demo:/bin/sh\n")
+            return "run"
+
+        with mock.patch.object(installer, "_run_hook_script", return_value=(True, "")) as run:
+            result = installer.install(self.paths, package, script_prompt=prompt)
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(result["txn"])
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "usr/bin/demo")))
+
+    def test_preinstall_run_failure(self) -> None:
+        package = self._pre_package()
+        with mock.patch.object(
+            installer, "_run_hook_script", return_value=(False, "exit 1: boom")
+        ):
+            with self.assertRaises(InstallError) as caught:
+                installer.install(
+                    self.paths, package, script_prompt=lambda *a: "run"
+                )
+        self.assertIn("preinstall script failed", str(caught.exception))
+        self.assertIn("boom", str(caught.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "usr/bin/demo")))
+
+    def test_preinstall_run_still_failing_checks(self) -> None:
+        package = self._pre_package()
+        with mock.patch.object(installer, "_run_hook_script", return_value=(True, "")):
+            with self.assertRaises(PreconditionError) as caught:
+                installer.install(
+                    self.paths, package, script_prompt=lambda *a: "run"
+                )
+        self.assertIn("did not satisfy checks", str(caught.exception))
+        self.assertTrue(caught.exception.prompted)
+
+    def test_preinstall_script_only_without_checks_prompts(self) -> None:
+        package = self.pack(
+            "demo",
+            "1.0",
+            {
+                "usr/bin/demo": b"d",
+                "usr/share/yuer/actions/demo/preinstall.sh": b"#!/bin/sh\ntrue\n",
+            },
+        )
+        calls = []
+
+        def prompt(phase, pkg, checks, script, text, allow_run):
+            calls.append((phase, checks, script))
+            return "ignore"
+
+        result = installer.install(self.paths, package, script_prompt=prompt)
+        self.assertEqual(calls, [("preinstall", [], "usr/share/yuer/actions/demo/preinstall.sh")])
+        self.assertIn(
+            "preinstall script ignored by user", " ".join(result["warnings"])
+        )
+
+    def test_postinstall_prompt_ignore(self) -> None:
+        package = self._post_package()
+        calls = []
+
+        def prompt(phase, pkg, checks, script, text, allow_run):
+            calls.append((phase, checks, script))
+            return "ignore"
+
+        result = installer.install(self.paths, package, script_prompt=prompt)
+        self.assertEqual(calls[0][0], "postinstall")
+        self.assertEqual(calls[0][1], ["file-exists:/run/demo"])
+        self.assertEqual(result["actions_required"], [])
+        self.assertIn(
+            "postinstall script ignored by user", " ".join(result["warnings"])
+        )
+
+    def test_postinstall_prompt_run(self) -> None:
+        package = self._post_package()
+        with mock.patch.object(
+            installer, "_run_hook_script", return_value=(True, "")
+        ) as run:
+            result = installer.install(
+                self.paths, package, script_prompt=lambda *a: "run"
+            )
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(result["actions_required"], [])
+
+    def test_postinstall_prompt_run_failure_is_warning(self) -> None:
+        package = self._post_package()
+        with mock.patch.object(
+            installer, "_run_hook_script", return_value=(False, "exit 3: bad")
+        ):
+            result = installer.install(
+                self.paths, package, script_prompt=lambda *a: "run"
+            )
+        self.assertIn(
+            "postinstall script failed", " ".join(result["warnings"])
+        )
+        self.assertTrue(result["actions_required"])
+
+    def test_postinstall_script_only_prompts(self) -> None:
+        package = self.pack(
+            "demo",
+            "1.0",
+            {
+                "usr/bin/demo": b"d",
+                "usr/share/yuer/actions/demo/postinstall.sh": b"#!/bin/sh\ntrue\n",
+            },
+        )
+        calls = []
+
+        def prompt(phase, pkg, checks, script, text, allow_run):
+            calls.append((phase, checks, script))
+            return "ignore"
+
+        installer.install(self.paths, package, script_prompt=prompt)
+        self.assertEqual(calls[0][0], "postinstall")
+        self.assertEqual(calls[0][1], [])
+
+    def _preremove_package(self) -> str:
+        return self.pack(
+            "demo",
+            "1.0",
+            {
+                "usr/bin/demo": b"d",
+                "usr/share/yuer/actions/demo/preremove.sh": b"#!/bin/sh\necho rm\n",
+            },
+        )
+
+    def test_remove_preremove_prompt_abort(self) -> None:
+        package = self._preremove_package()
+        installer.install(self.paths, package)
+        with self.assertRaises(UsageError):
+            installer.remove(self.paths, "demo", script_prompt=lambda *a: "abort")
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "usr/bin/demo")))
+        rows = installer.listing(self.paths)
+        self.assertEqual([row["name"] for row in rows], ["demo"])
+
+    def test_remove_preremove_prompt_ignore(self) -> None:
+        package = self._preremove_package()
+        installer.install(self.paths, package)
+        result = installer.remove(
+            self.paths, "demo", script_prompt=lambda *a: "ignore"
+        )
+        self.assertIn(
+            "preremove script ignored by user", " ".join(result["warnings"])
+        )
+        self.assertFalse(os.path.isfile(os.path.join(self.root, "usr/bin/demo")))
+
+    def test_remove_preremove_prompt_run(self) -> None:
+        package = self._preremove_package()
+        installer.install(self.paths, package)
+        with mock.patch.object(
+            installer, "_run_hook_script", return_value=(True, "")
+        ) as run:
+            installer.remove(self.paths, "demo", script_prompt=lambda *a: "run")
+        self.assertEqual(run.call_count, 1)
+
+    def test_remove_preremove_without_prompt_aborts(self) -> None:
+        package = self._preremove_package()
+        installer.install(self.paths, package)
+        with self.assertRaises(PreconditionError) as caught:
+            installer.remove(self.paths, "demo")
+        self.assertEqual(caught.exception.phase, "preremove")
+        self.assertIn("echo rm", caught.exception.script_text or "")
+
+    def test_cli_interactive_choices(self) -> None:
+        class FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        package = self._pre_package()
+        with mock.patch.object(sys, "stdin", FakeTTY()):
+            with mock.patch("builtins.input", return_value="N"):
+                rc, out, err = self.cli("install", package)
+        self.assertEqual(rc, 4)
+        self.assertEqual(out, "")
+        self.assertIn("Choose:", err)
+        self.assertIn("default N", err)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "usr/bin/demo")))
+
+        with mock.patch.object(sys, "stdin", FakeTTY()):
+            with mock.patch("builtins.input", return_value="I"):
+                rc, out, err = self.cli("install", package)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("installed demo 1.0", out)
+        self.assertIn("preinstall script ignored by user", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "usr/bin/demo")))
+
+    def test_cli_json_never_prompts(self) -> None:
+        class FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        package = self._pre_package()
+        with mock.patch.object(sys, "stdin", FakeTTY()):
+            rc, out, err = self.cli("install", package, "--json")
+        self.assertEqual(rc, 4)
+        self.assertEqual(out, "")
+        self.assertIn("action required", err)
+
+    def test_cli_interactive_postinstall_prompt_default_ignore(self) -> None:
+        class FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        package = self._post_package()
+        with mock.patch.object(sys, "stdin", FakeTTY()):
+            with mock.patch("builtins.input", return_value=""):
+                rc, out, err = self.cli("install", package)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("postinstall script ignored by user", out)
+        self.assertIn("default I", err)
 
 
 class GreenPromptTests(unittest.TestCase):

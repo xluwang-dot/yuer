@@ -62,9 +62,15 @@ When a check is not satisfied, yuer prints the script shipped at
 `usr/share/yuer/actions/<pkg>/<phase>.sh` for the user to run — yuer never
 executes package scripts.
 
-- `preinstall` checks run before anything is written (failure aborts, exit 4);
-- `postinstall` checks run after commit (prompt only; install still succeeds;
-  `actions_required` in `--json`);
+- `preinstall` checks run before anything is written; when a check fails (or the
+  package ships `preinstall.sh` without checks) an interactive prompt offers
+  `I` ignore / `Y` run the script then continue / `N` exit (default N, exit 4);
+- `postinstall` runs after commit; the prompt offers `I` ignore (default) /
+  `Y` run the script; the install still succeeds and `--json` carries
+  `actions_required` when unanswered;
+- `Y` runs the shown script with `/bin/sh` (only when `--root /`); non-interactive
+  sessions never run scripts (preinstall falls back to N, exit 4);
+- `preremove` scripts are prompted the same way before removal (I/Y/N);
 - actions fail soft: a missing tool or a failing command is a warning (W);
 - packing: `yuer pack ... --preinstall "user-exists:sshd,dir-exists:/var/lib/sshd"`
   and `--hooks "ldconfig,dir-exists:/run/sshd"`.

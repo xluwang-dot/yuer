@@ -732,7 +732,7 @@ def _download_one(
                                 source, sink, limit=size - start, progress=prog
                             )
                 else:
-                    url = base.rstrip("/") + "/" + urllib.parse.quote(rel, safe="/+")
+                    url = base.rstrip("/") + "/" + urllib.parse.quote(rel, safe="/")
                     headers = {"Range": f"bytes={start}-"} if start else {}
                     request = urllib.request.Request(url, headers=headers)
                     with urllib.request.urlopen(request, timeout=timeout) as response:

@@ -54,7 +54,7 @@ class RepoBase(unittest.TestCase):
         self.paths = Paths(self.root)
         self.out = os.path.join(self.base, "out")
         self.repo_dir = os.path.join(self.base, "repo")
-        os.makedirs(os.path.join(self.repo_dir, "pkgs", "+current"))
+        os.makedirs(os.path.join(self.repo_dir, "pkgs", "current"))
         self.set_repo("file://" + self.repo_dir)
 
     def set_repo(self, url: str) -> None:
@@ -92,8 +92,8 @@ class RepoBase(unittest.TestCase):
             files or {f"usr/bin/{name}": f"#!/bin/sh\necho {name} {version}\n".encode()},
             depends,
         )
-        current = os.path.join(self.repo_dir, "pkgs", "+current")
-        deprecated = os.path.join(self.repo_dir, "pkgs", "+deprecated")
+        current = os.path.join(self.repo_dir, "pkgs", "current")
+        deprecated = os.path.join(self.repo_dir, "pkgs", "deprecated")
         for existing in sorted(os.listdir(current)):
             if not existing.endswith(".chun"):
                 continue
@@ -106,7 +106,7 @@ class RepoBase(unittest.TestCase):
         return os.path.join(current, os.path.basename(package))
 
     def write_index(self) -> None:
-        current = os.path.join(self.repo_dir, "pkgs", "+current")
+        current = os.path.join(self.repo_dir, "pkgs", "current")
         packages: dict[str, list[dict]] = {}
         for filename in sorted(os.listdir(current)):
             if not filename.endswith(".chun"):
@@ -121,7 +121,7 @@ class RepoBase(unittest.TestCase):
                 "release": doc.get("release", 1),
                 "arch": doc["arch"],
                 "class": doc.get("class", "port"),
-                "file": f"pkgs/+current/{filename}",
+                "file": f"pkgs/current/{filename}",
                 "sha256": "sha256:" + digest,
                 "size": os.path.getsize(path),
                 "files_count": doc.get("files_count", 0),
@@ -323,7 +323,7 @@ class DownloadTests(RepoBase):
         repolib.fetch_index(self.paths)
         plan = repolib.build_plan(self.paths, names=["demo"])
         # Corrupt the repository file after the index was generated.
-        current = os.path.join(self.repo_dir, "pkgs", "+current")
+        current = os.path.join(self.repo_dir, "pkgs", "current")
         name = os.listdir(current)[0]
         with open(os.path.join(current, name), "wb") as handle:
             handle.write(b"corrupted")
@@ -364,7 +364,7 @@ class SearchTests(RepoBase):
                                 "version": "2.44",
                                 "release": 1,
                                 "arch": "x86_64",
-                                "file": "pkgs/+current/glibc-2.44-1.x86_64.chun",
+                                "file": "pkgs/current/glibc-2.44-1.x86_64.chun",
                                 "paths": ["lib/libc.so.6"],
                             }
                         ],

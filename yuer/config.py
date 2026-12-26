@@ -12,6 +12,7 @@ Fields:
 |---|---|
 | `src_dir` | material directory (user build output / ready-made trees, packing input) |
 | `build_dir` | working root: staging and built packages live under it |
+| `repo` | repository URL for `update` / `install <name>` / `search` / `list` (e.g. `https://repo.example/chunos`) |
 """
 
 from __future__ import annotations

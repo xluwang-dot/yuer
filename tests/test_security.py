@@ -124,6 +124,18 @@ class TreeTests(TempRoot):
         with self.assertRaises(TreeSecurityError):
             inspect(stage)
 
+    def test_opt_top_level_allowed(self) -> None:
+        """FHS /opt holds add-on packages such as /opt/rustc-<ver>."""
+        stage = self.stage()
+        self.write(stage, "opt/rustc-1.90/bin/rustc", b"x", mode=0o755)
+        os.makedirs(os.path.join(stage, "usr/bin"), exist_ok=True)
+        os.symlink("../../opt/rustc-1.90/bin/rustc",
+                   os.path.join(stage, "usr/bin/rustc"))
+        paths = [item.path for item in inspect(stage)]
+        self.assertIn("opt", paths)
+        self.assertIn("opt/rustc-1.90/bin/rustc", paths)
+        self.assertIn("usr/bin/rustc", paths)
+
     def test_not_a_directory(self) -> None:
         target = os.path.join(self.root, "file")
         atomic_write_text(target, "x")

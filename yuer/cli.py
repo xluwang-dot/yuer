@@ -21,6 +21,7 @@ existing file); the flag is still accepted for compatibility.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import shutil
@@ -35,6 +36,7 @@ from . import repo as repolib
 from .core.errors import PreconditionError, UsageError, YuerError
 from .core.lock import LockBusy, exclusive
 from .core.paths import Paths
+from .core.store import PkgDB
 
 COMMANDS = ("pack", "install", "remove", "list", "update", "search")
 
@@ -72,8 +74,9 @@ def _parser() -> argparse.ArgumentParser:
                         help="preinstall trigger checks, comma separated, e.g. user-exists:sshd,dir-exists:/var/lib/sshd")
     parser.add_argument("--preremove", default=None,
                         help="preremove actions, comma separated, e.g. install-info-remove")
-    parser.add_argument("--release", type=int, default=1,
-                        help="package release count, e.g. 26122601 (2026-12-26 #1)")
+    parser.add_argument("--release", type=int, default=None,
+                        help="package release count as YYMMDDNN (e.g. 26122601); "
+                             "default: auto = today's date + next count for this package (t0014)")
     parser.add_argument("--source-url", dest="source_url", default=None)
     parser.add_argument("--source-sha256", dest="source_sha256", default=None)
     parser.add_argument("target", nargs="?",
@@ -138,6 +141,42 @@ def _source(args: argparse.Namespace) -> dict[str, str] | None:
     return doc
 
 
+def _today_ymd() -> int:
+    """Local date as ``YYMMDD`` (e.g. ``261227``) — the date half of a release."""
+    day = datetime.date.today()
+    return (day.year % 100) * 10000 + day.month * 100 + day.day
+
+
+def _resolve_release(
+    args: argparse.Namespace, name: str, version: str
+) -> tuple[int, bool]:
+    """Return ``(release, auto)``.
+
+    An explicit ``--release`` always wins.  Otherwise the next ``YYMMDDNN`` for
+    *today*, counting today's releases from three sources (t0014): the output
+    directory, the ledger and the cached repository index.  All three reads are
+    best-effort — an unreadable source must never block a pack.
+    """
+    if args.release is not None:
+        return args.release, False
+    paths = Paths(os.path.expanduser(args.root))
+    used: list[int] = list(packer.releases_in_out(args.out, name, version))
+    try:
+        entry = (PkgDB(paths).load().get("packages") or {}).get(name)
+        if entry and entry.get("release") is not None:
+            used.append(int(entry["release"]))
+    except Exception:
+        pass
+    try:
+        index = repolib.load_cached_index(paths)
+        for row in (index.get("packages") or {}).get(name) or []:
+            if row.get("release") is not None:
+                used.append(int(row["release"]))
+    except Exception:
+        pass
+    return packer.auto_release(name, version, today=_today_ymd(), used=used), True
+
+
 def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
     path = _resolve_dir(target, args.stage)
     if not os.path.isdir(path):
@@ -147,12 +186,15 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
             "  pass --stage <dir>; the directory name must be <name>-<version>, e.g. bison-3.8.2"
         )
     name, version = config.split_name_version(os.path.basename(path))
+    release, auto = _resolve_release(args, name, version)
+    if auto:
+        print(f"release: {release} (auto)", file=sys.stderr)
     reports: list = []
     out = packer.pack(
         path,
         name=name,
         version=version,
-        release=args.release,
+        release=release,
         out_dir=args.out,
         strip=not args.no_strip,
         keep_debug=args.keep_debug,

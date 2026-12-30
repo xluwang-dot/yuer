@@ -80,6 +80,24 @@ class InstallTests(Base):
         self.assertFalse(os.path.lexists(os.path.join(self.root, "usr/bin/demo")))
         self.assertEqual(installer.listing(self.paths), [])
 
+    def test_install_and_remove_under_opt(self) -> None:
+        """FHS /opt: package tree plus a cross-top-level relative symlink."""
+        package = self.pack(
+            extra={"opt/demo/bin/demo": b"#!/bin/sh\necho opt\n"},
+            links={"usr/bin/demo": "../../opt/demo/bin/demo"},
+        )
+        result = self.install(package)
+        self.assertEqual(result["name"], "demo")
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "opt/demo/bin/demo")))
+        self.assertTrue(os.path.islink(os.path.join(self.root, "usr/bin/demo")))
+        self.assertEqual(
+            os.readlink(os.path.join(self.root, "usr/bin/demo")),
+            "../../opt/demo/bin/demo",
+        )
+        installer.remove(self.paths, "demo")
+        self.assertFalse(os.path.lexists(os.path.join(self.root, "opt/demo/bin/demo")))
+        self.assertFalse(os.path.lexists(os.path.join(self.root, "usr/bin/demo")))
+
     def test_dry_run_writes_nothing(self) -> None:
         package = self.pack()
         result = self.install(package, dry_run=True)
@@ -369,11 +387,21 @@ class CliTests(Base):
             fh.write(b"x")
         out = os.path.join(self.base, "out2")
         with contextlib.redirect_stdout(io.StringIO()) as buf:
-            rc = cli.main(["--stage", stage_root, "--out", out, "--class", "port", "util-linux-2.42.2"])
+            rc = cli.main([
+                "--root", self.base,
+                "--stage", stage_root,
+                "--out", out,
+                "--class", "port",
+                "util-linux-2.42.2",
+            ])
         self.assertEqual(rc, 0)
         produced = buf.getvalue().strip()
         self.assertTrue(produced.endswith(".chun"))
-        self.assertIn("util-linux-2.42.2-1.", os.path.basename(produced))
+        # default release is the auto YYMMDDNN (t0014): today's date + 01
+        self.assertIn(
+            f"util-linux-2.42.2-{cli._today_ymd()}01.",
+            os.path.basename(produced),
+        )
 
     def test_pack_missing_dir_reports_stage(self) -> None:
         import contextlib

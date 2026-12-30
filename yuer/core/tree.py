@@ -43,7 +43,9 @@ from typing import Iterable
 
 from .jsonio import sha256_file, sha256_hex
 
-ALLOWED_TOP = ("usr", "etc", "var", "lib", "lib64", "bin", "sbin")
+# FHS reserves /opt for add-on packages (rustc-<ver>, vendor apps such as
+# wechat/wps); packages may land their tree under opt/<name>.
+ALLOWED_TOP = ("usr", "etc", "var", "lib", "lib64", "bin", "sbin", "opt")
 
 
 class TreeSecurityError(ValueError):

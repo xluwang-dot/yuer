@@ -66,6 +66,24 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(mf.validate(doc), [])
 
+    def test_allow_opt_top_level(self) -> None:
+        doc = mf.build(
+            _members([
+                ("opt/rustc-1.90/bin/rustc", "file", 0o755, "sha256:" + "a" * 64),
+                ("usr/bin/rustc", "symlink", 0o777, "../../opt/rustc-1.90/bin/rustc"),
+            ]),
+            name="demo", version="1.0", class_="port",
+        )
+        self.assertEqual(mf.validate(doc), [])
+
+    def test_reject_top_level_outside_whitelist(self) -> None:
+        with self.assertRaises(mf.ManifestError) as ctx:
+            mf.build(
+                _members([("srv/demo", "file", 0o644, "sha256:" + "a" * 64)]),
+                name="demo", version="1.0", class_="port",
+            )
+        self.assertIn("top-level", str(ctx.exception))
+
     def test_reject_identity_files(self) -> None:
         for path in ("etc/passwd", "etc/shadow", "etc/group", "etc/gshadow"):
             with self.assertRaises(mf.ManifestError):

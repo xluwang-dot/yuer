@@ -16,6 +16,7 @@ on disk. Disable with ``--no-strip``.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import tarfile
 import tempfile
@@ -37,6 +38,63 @@ class PackError(RuntimeError):
 
 def package_filename(name: str, version: str, release: int, arch: str) -> str:
     return f"{name}-{version}-{release}.{arch}{PACKAGE_SUFFIX}"
+
+
+def releases_in_out(out_dir: str, name: str, version: str) -> list[int]:
+    """Release numbers of ``(name, version)`` already sitting in ``out_dir``.
+
+    Matches the :func:`package_filename` layout and returns the parsed release
+    numbers (empty when the directory does not exist).
+    """
+    if not os.path.isdir(out_dir):
+        return []
+    pattern = re.compile(
+        rf"^{re.escape(name)}-{re.escape(version)}-(\d+)\.[^.]+"
+        rf"{re.escape(PACKAGE_SUFFIX)}$"
+    )
+    found: list[int] = []
+    for entry in sorted(os.listdir(out_dir)):
+        match = pattern.match(entry)
+        if match:
+            found.append(int(match.group(1)))
+    return found
+
+
+def auto_release(
+    name: str,
+    version: str,
+    *,
+    today: int,
+    used: Iterable[int] = (),
+) -> int:
+    """Next ``YYMMDDNN`` release for ``(name, version)`` (t0014, default on).
+
+    ``today`` is the local date as ``YYMMDD`` (e.g. ``261227``).  Only releases
+    recorded **for today** count — numbers from other days are ignored, so the
+    counter resets across days.  Returns ``today * 100 + NN`` where ``NN`` is
+    one past the highest NN already used today (``01`` when nothing was packed
+    today).
+
+    ``used`` gathers release numbers from the output directory, the ledger and
+    the cached repository index; the caller decides which sources to consult.
+    """
+    ymd = int(today)
+    best = 0
+    for raw in used:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value // 100 == ymd:
+            nn = value % 100
+            if nn > best:
+                best = nn
+    if best >= 99:
+        raise PackError(
+            f"release counter exhausted for {name} {version}: 99 packs today, "
+            "pass --release explicitly"
+        )
+    return ymd * 100 + best + 1
 
 
 def _epoch() -> int | None:

@@ -77,7 +77,11 @@ executes package scripts.
 - packing: `yuer pack ... --preinstall "user-exists:sshd,dir-exists:/var/lib/sshd"`
   and `--hooks "ldconfig,dir-exists:/run/sshd"`;
   `--release 26122601` sets the integer release (`YYMMDDNN`: 2026-12-26 #1),
-  so a same-version repack is recognized by `yuer update` (default `1`).
+  so a same-version repack is recognized by `yuer update`;
+  **the default is auto since 0.4.4 (t0014)** — today's `YYMMDD` plus one past
+  the highest count already used *today* for that package (counted from the
+  output directory, the ledger and the cached repo index), so the counter
+  resets across days; pass `--release` to override.
 
 Full convention: `docs/actions.md` (dev tree).
 

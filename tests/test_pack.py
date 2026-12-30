@@ -15,7 +15,7 @@ import unittest
 
 from yuer import cli
 from yuer.core import manifest as mf
-from yuer.pack import PackError, pack
+from yuer.pack import PackError, auto_release, pack, releases_in_out
 
 
 from contextlib import contextmanager
@@ -464,6 +464,7 @@ class CliReleaseTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main([
+                "--root", self.base,
                 "--stage", self.stage_root,
                 "--out", self.out,
                 "--class", "port",
@@ -485,18 +486,81 @@ class CliReleaseTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(target), out)
         self.assertEqual(self._manifest(target)["release"], 26122601)
 
-    def test_default_release_is_one(self) -> None:
+    def test_default_release_is_auto_today01(self) -> None:
         rc, out, err = self._cli()
         self.assertEqual(rc, 0, err)
-        target = os.path.join(self.out, f"demo-1.0-1.{mf.arch_name()}.chun")
+        ymd = cli._today_ymd()
+        target = os.path.join(self.out, f"demo-1.0-{ymd}01.{mf.arch_name()}.chun")
         self.assertTrue(os.path.isfile(target), out)
-        self.assertEqual(self._manifest(target)["release"], 1)
+        self.assertEqual(self._manifest(target)["release"], ymd * 100 + 1)
+        self.assertIn("(auto)", err)
+
+    def test_auto_release_increments_within_the_day(self) -> None:
+        ymd = cli._today_ymd()
+        # output dir already holds today's #5 -> next pack must be #6
+        stale = os.path.join(self.out, f"demo-1.0-{ymd}05.{mf.arch_name()}.chun")
+        with open(stale, "wb") as fh:
+            fh.write(b"placeholder")
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, err)
+        target = os.path.join(self.out, f"demo-1.0-{ymd}06.{mf.arch_name()}.chun")
+        self.assertTrue(os.path.isfile(target), out)
+        self.assertEqual(self._manifest(target)["release"], ymd * 100 + 6)
+
+    def test_auto_release_ignores_other_days(self) -> None:
+        ymd = cli._today_ymd()
+        # yesterday's numbers never extend today's counter
+        stale = os.path.join(self.out, f"demo-1.0-{ymd - 1}09.{mf.arch_name()}.chun")
+        with open(stale, "wb") as fh:
+            fh.write(b"placeholder")
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, err)
+        target = os.path.join(self.out, f"demo-1.0-{ymd}01.{mf.arch_name()}.chun")
+        self.assertTrue(os.path.isfile(target), out)
+        self.assertEqual(self._manifest(target)["release"], ymd * 100 + 1)
 
     def test_release_must_be_positive(self) -> None:
         for bad in ("0", "-1"):
             with self.subTest(bad=bad):
                 rc, _out, _err = self._cli("--release", bad)
                 self.assertNotEqual(rc, 0)
+
+
+class AutoReleaseHelperTest(unittest.TestCase):
+    """t0014: auto release helpers (``pack.auto_release`` / ``releases_in_out``)."""
+
+    def test_first_pack_of_the_day_is_01(self) -> None:
+        self.assertEqual(auto_release("demo", "1.0", today=261227, used=[]), 26122701)
+
+    def test_counts_only_today(self) -> None:
+        used = [26122705, 26122609, 1, "26122707", None, "junk"]
+        self.assertEqual(
+            auto_release("demo", "1.0", today=261227, used=used), 26122708
+        )
+
+    def test_exhausted_counter_raises(self) -> None:
+        with self.assertRaises(PackError):
+            auto_release("demo", "1.0", today=261227, used=[26122799])
+
+    def test_releases_in_out(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for entry in (
+            "demo-1.0-26122601.x86_64.chun",
+            "demo-1.0-26122703.x86_64.chun",
+            "demo-1.0-26122709.aarch64.chun",
+            "other-1.0-26122709.x86_64.chun",
+            "demo-1.0.txt",
+        ):
+            with open(os.path.join(tmp.name, entry), "wb"):
+                pass
+        self.assertEqual(
+            releases_in_out(tmp.name, "demo", "1.0"),
+            [26122601, 26122703, 26122709],
+        )
+        self.assertEqual(
+            releases_in_out(os.path.join(tmp.name, "missing"), "demo", "1.0"), []
+        )
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ numbers:
   snapshots; stays at 1.
 """
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 PKGDB_SCHEMA = 2
 AUDIT_SCHEMA = 1

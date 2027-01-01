@@ -199,6 +199,44 @@ def _fix_absolute_symlinks(
     return changed
 
 
+def _fix_dangling_symlinks(
+    stage: str, ledger_files: set[str] | None, changes: list[str]
+) -> bool:
+    """Drop in-package dangling relative symlinks not covered by the ledger.
+
+    A symlink whose target neither exists in the stage nor belongs to an
+    installed package triggers yuer's post-install V4 error.  Absolute links
+    are left for ``_fix_absolute_symlinks`` (rewrite or blocker).
+    """
+    changed = False
+    ledger_files = ledger_files or set()
+    for root, _dirs, files in os.walk(stage):
+        for name in files:
+            full = os.path.join(root, name)
+            if not os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, stage).replace(os.sep, "/")
+            target = os.readlink(full)
+            if os.path.isabs(target):
+                continue
+            resolved = os.path.normpath(
+                os.path.join(os.path.dirname(rel), target)
+            ).replace(os.sep, "/")
+            if resolved.startswith("..") or resolved.startswith("/"):
+                continue
+            if os.path.lexists(os.path.join(stage, resolved)):
+                continue
+            if resolved in ledger_files:
+                continue
+            os.unlink(full)
+            changes.append(
+                f"dropped dangling symlink: {rel} -> {target} "
+                "(target neither in package nor in ledger)"
+            )
+            changed = True
+    return changed
+
+
 def _drop_loader_configs(stage: str, report: dict[str, Any], changes: list[str]) -> bool:
     changed = False
     for rel in report["private"].get("loader_config") or []:
@@ -628,6 +666,8 @@ def adapt_deb(
         if _drop_loader_configs(stage, report, changes):
             _refresh_stage(report, stage, sons)
         if _relocate_global_libs(stage, report, name, changes, blockers):
+            _refresh_stage(report, stage, sons)
+        if _fix_dangling_symlinks(stage, ledger_files, changes):
             _refresh_stage(report, stage, sons)
         if _fix_runpaths(stage, report, changes, blockers):
             _refresh_stage(report, stage, sons)

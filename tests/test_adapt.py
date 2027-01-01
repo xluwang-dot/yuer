@@ -207,6 +207,21 @@ class AdaptDebTests(unittest.TestCase):
         self.assertEqual(os.readlink(link), "../conf.avail/40-wps.conf")
         self.assertEqual(blockers, [])
 
+    def test_dangling_symlinks_dropped_unless_ledger_owned(self) -> None:
+        stage = os.path.join(self.base, "stage")
+        os.makedirs(os.path.join(stage, "opt/demo"))
+        os.symlink("libbz2.so.1.0.4", os.path.join(stage, "opt/demo/libbz2.so"))
+        os.symlink("../../usr/lib/libbar.so.1",
+                   os.path.join(stage, "opt/demo/libbar.so"))
+        changes: list[str] = []
+        changed = adapt._fix_dangling_symlinks(
+            stage, {"usr/lib/libbar.so.1"}, changes
+        )
+        self.assertTrue(changed)
+        self.assertFalse(os.path.lexists(os.path.join(stage, "opt/demo/libbz2.so")))
+        self.assertTrue(os.path.lexists(os.path.join(stage, "opt/demo/libbar.so")))
+        self.assertTrue(any("libbz2.so" in c for c in changes))
+
     def test_loader_config_is_removed(self) -> None:
         deb = self._deb(
             "ldcfg.deb",

@@ -22,5 +22,5 @@ else
 fi
 
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
-export YUER_HOME="${YUER_HOME:-$REPO}"
-exec python3 -m yuer "$@"
+export PYTHONDONTWRITEBYTECODE=1
+exec python3 -B -m yuer "$@"

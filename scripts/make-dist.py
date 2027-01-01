@@ -97,8 +97,11 @@ def main() -> int:
     # inside the tarball so selfcheck can read the real build info.
     with open(os.path.join(ROOT, "VERSION"), "w", encoding="utf-8") as fh:
         fh.write(text)
-    print(target)
-    print(f"sha256:{digest}")
+    print(target, flush=True)
+    print(f"sha256:{digest}", flush=True)
+    build_chun = os.path.join(ROOT, "scripts", "build-chun.sh")
+    if os.path.isfile(build_chun):
+        subprocess.run([build_chun], check=True)
     return 0
 
 

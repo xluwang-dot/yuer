@@ -9,9 +9,12 @@
     yuer list [name]               installed packages (+ repository availability)
     yuer update                    refresh the index and upgrade installed packages
     yuer search <pattern>          filename search (ledger + repository API)
+    yuer adapt <file.deb>          adapt a vendor .deb into a stage tree
+                                   (ELF checks/fixes + script lists, optional --pack)
 
-Staging root resolution: ``--stage`` -> ``$YUER_STAGE`` -> ``$YUER_HOME/stage``
--> ``<repo>/stage``. The package name and version are split from the directory
+Staging root resolution: ``--stage`` -> ``$YUER_STAGE`` ->
+``<workspace_dir>/dest`` (config.json, default ``/root/yuer_workspace``).
+The package name and version are split from the directory
 name (``bison-3.8.2`` -> name=bison, version=3.8.2).
 
 ``--yes`` is the default behaviour (non-interactive, ``/etc`` conflicts keep the
@@ -29,6 +32,7 @@ import sys
 import tempfile
 from typing import Any
 
+from . import __version__
 from . import config
 from . import install as installer
 from . import pack as packer
@@ -38,7 +42,7 @@ from .core.lock import LockBusy, exclusive
 from .core.paths import Paths
 from .core.store import PkgDB
 
-COMMANDS = ("pack", "install", "remove", "list", "update", "search")
+COMMANDS = ("pack", "install", "remove", "list", "update", "search", "adapt")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -48,12 +52,16 @@ def _parser() -> argparse.ArgumentParser:
         epilog="examples: yuer bison-3.8.2   |   yuer install bison-3.8.2-1.x86_64.chun"
                "   |   yuer update   |   yuer search libc.so",
     )
+    parser.add_argument("--version", action="version",
+                        version=f"yuer {__version__}")
     parser.add_argument("--root", default=os.environ.get("YUER_ROOT", "/"),
                         help="treat <dir> as the system root (test isolation)")
     parser.add_argument("--stage", default=None,
-                        help="packaging staging root (default $YUER_STAGE or <repo>/stage)")
-    parser.add_argument("--out", default=".",
-                        help="output directory for the built package (default: current dir)")
+                        help="packaging staging root (default $YUER_STAGE or "
+                             "<workspace_dir>/dest from config)")
+    parser.add_argument("--out", default=None,
+                        help="output directory for the built package "
+                             "(default: <workspace_dir>/release from config)")
     parser.add_argument("--no-strip", action="store_true", dest="no_strip",
                         help="skip pre-pack stripping (debugging; ELF is stripped by default)")
     parser.add_argument("--keep-debug", action="store_true", dest="keep_debug",
@@ -79,8 +87,17 @@ def _parser() -> argparse.ArgumentParser:
                              "default: auto = today's date + next count for this package (t0014)")
     parser.add_argument("--source-url", dest="source_url", default=None)
     parser.add_argument("--source-sha256", dest="source_sha256", default=None)
+    parser.add_argument("--work", default=None,
+                        help="adapt: work directory for the extracted package "
+                             "(default: <workspace_dir>/work from config)")
+    parser.add_argument("--ledger", default=None,
+                        help="adapt: pkgdb.json used for dependency/script checks")
+    parser.add_argument("--no-fix", dest="no_fix", action="store_true",
+                        help="adapt: report only (do not fix the stage / ship scripts)")
+    parser.add_argument("--pack", action="store_true",
+                        help="adapt: pack the adapted stage with yuer pack when clean")
     parser.add_argument("target", nargs="?",
-                        help="directory name (bison-3.8.2) or command pack/install/remove/list/update/search")
+                        help="directory name (bison-3.8.2) or command pack/install/remove/list/update/search/adapt")
     parser.add_argument("rest", nargs="*", help=argparse.SUPPRESS)
     return parser
 
@@ -112,12 +129,17 @@ def _ask_factory(enabled: bool):
     return ask
 
 
-def _resolve_dir(target: str, stage: str | None) -> str:
+def _resolve_dir(target: str, stage: str | None, root: str = "/") -> str:
     """Absolute or contains a slash -> treat as a path; otherwise look under the
     staging root."""
     if os.path.isabs(target) or "/" in target:
         return os.path.abspath(os.path.expanduser(target))
-    return os.path.join(config.stage_root(stage), target)
+    return os.path.join(config.stage_root(stage, root), target)
+
+
+def _out_dir(args: argparse.Namespace) -> str:
+    """Resolve ``--out``: explicit flag -> config workspace ``release/``."""
+    return config.out_dir(args.out, args.root)
 
 
 def _csv(value: str | None) -> list[str]:
@@ -160,7 +182,7 @@ def _resolve_release(
     if args.release is not None:
         return args.release, False
     paths = Paths(os.path.expanduser(args.root))
-    used: list[int] = list(packer.releases_in_out(args.out, name, version))
+    used: list[int] = list(packer.releases_in_out(_out_dir(args), name, version))
     try:
         entry = (PkgDB(paths).load().get("packages") or {}).get(name)
         if entry and entry.get("release") is not None:
@@ -178,11 +200,11 @@ def _resolve_release(
 
 
 def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
-    path = _resolve_dir(target, args.stage)
+    path = _resolve_dir(target, args.stage, args.root)
     if not os.path.isdir(path):
         raise UsageError(
             f"directory to pack not found: {path}\n"
-            f"  staging root: {config.stage_root(args.stage)}\n"
+            f"  staging root: {config.stage_root(args.stage, args.root)}\n"
             "  pass --stage <dir>; the directory name must be <name>-<version>, e.g. bison-3.8.2"
         )
     name, version = config.split_name_version(os.path.basename(path))
@@ -195,7 +217,7 @@ def _pack(target: str, args: argparse.Namespace, json_mode: bool) -> int:
         name=name,
         version=version,
         release=release,
-        out_dir=args.out,
+        out_dir=_out_dir(args),
         strip=not args.no_strip,
         keep_debug=args.keep_debug,
         report_out=reports,
@@ -653,6 +675,77 @@ def _run_list(paths: Paths, pattern: str, json_mode: bool) -> int:
     return 0
 
 
+def _adapt(args: argparse.Namespace, json_mode: bool) -> int:
+    from . import adapt as adaptlib
+    where = os.path.expanduser(args.root)
+    if not args.rest:
+        raise UsageError(
+            "usage: yuer adapt <file.deb> [--work DIR] [--ledger FILE] [--no-fix] [--pack]"
+        )
+    if len(args.rest) > 1:
+        raise UsageError("yuer adapt accepts one package file at a time")
+    if args.no_fix and args.pack:
+        raise UsageError("--no-fix cannot be combined with --pack")
+    package = args.rest[0]
+    work = config.work_dir(args.work, args.root)
+    ledger = args.ledger or adaptlib.default_ledger(where)
+    result = adaptlib.adapt_deb(
+        package,
+        work=work,
+        ledger=ledger,
+        fix=not args.no_fix,
+        pack=False,
+    )
+    meta = result.get("package_meta") or {}
+    packed = None
+    if args.pack and not result["blockers"]:
+        release, auto = _resolve_release(args, meta["name"], meta["version"])
+        if auto:
+            print(f"release: {release} (auto)", file=sys.stderr)
+        depends = sorted(
+            {provider for provider in (result["deps"].get("ok_ledger") or {}).values()}
+        )
+        for extra in _csv(args.depends):
+            if extra not in depends:
+                depends.append(extra)
+        kwargs: dict[str, Any] = dict(
+            name=meta["name"],
+            version=meta["version"],
+            release=release,
+            class_=args.class_ or "port",
+            depends_required=depends,
+            out_dir=_out_dir(args),
+            strip=not args.no_strip,
+            keep_debug=args.keep_debug,
+            progress=not json_mode,
+        )
+        if meta.get("arch"):
+            kwargs["arch"] = meta["arch"]
+        packed = packer.pack(result["stage"], **kwargs)
+    result["packed"] = packed
+
+    if json_mode:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if not result["blockers"] else 1
+
+    _print_deb(result)
+    print(f"adapt: stage {result['stage']}")
+    for change in result.get("fixes") or []:
+        print(f"  fix: {change}")
+    for script in result.get("shipped_scripts") or []:
+        print(f"  script: {script}")
+    blockers = result.get("blockers") or []
+    if blockers:
+        print(f"blockers ({len(blockers)}):")
+        for blocker in blockers:
+            print(f"  - {blocker}")
+    if packed:
+        print(f"packed: {packed}")
+    elif args.pack and blockers:
+        print("not packed: blockers remain", file=sys.stderr)
+    return 0 if not result["blockers"] else 1
+
+
 def _run(args: argparse.Namespace, json_mode: bool) -> int:
     target = args.target
     if target is None:
@@ -666,6 +759,9 @@ def _run(args: argparse.Namespace, json_mode: bool) -> int:
         if not args.rest:
             raise UsageError("usage: yuer pack <dir>")
         return _pack(args.rest[0], args, json_mode)
+
+    if target == "adapt":
+        return _adapt(args, json_mode)
 
     paths = Paths(os.path.expanduser(args.root))
 

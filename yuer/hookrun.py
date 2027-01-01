@@ -144,6 +144,66 @@ def _h_desktop_db(paths: Paths, doc: dict[str, Any]) -> str | None:
     return _run([exe, directory])
 
 
+def _h_mime_db(paths: Paths, doc: dict[str, Any]) -> str | None:
+    exe = _which("update-mime-database")
+    if not exe:
+        return "update-mime-database not found (skipped)"
+    directory = _rooted(paths, "usr/share/mime")
+    if not os.path.isdir(directory):
+        return None
+    return _run([exe, directory])
+
+
+def _pixbuf_cache_dir() -> str | None:
+    """The loaders.cache directory, read from gdk-pixbuf-2.0.pc.
+
+    ``gdk-pixbuf-query-loaders --update-cache`` writes the cache with
+    ``g_file_set_contents``: when its directory is missing it prints an error
+    but still exits 0.  A gdk-pixbuf built without any loader (2026-12-31:
+    the old loaders are disabled in favour of glycin) never creates
+    /usr/lib/gdk-pixbuf-2.0/2.10.0, so the cache would be silently skipped.
+    """
+    for tool in ("pkg-config", "pkgconf"):
+        exe = _which(tool)
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run(
+                [exe, "--variable=gdk_pixbuf_cache_file", "gdk-pixbuf-2.0"],
+                capture_output=True, text=True, timeout=TIMEOUT, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        path = (proc.stdout or "").strip()
+        if proc.returncode == 0 and path:
+            return os.path.dirname(path)
+    return None
+
+
+def _h_pixbuf_loaders(paths: Paths, doc: dict[str, Any]) -> str | None:
+    exe = _which("gdk-pixbuf-query-loaders")
+    if not exe:
+        return "gdk-pixbuf-query-loaders not found (skipped)"
+    if paths.root != "/":
+        return "skipped (root is not /)"
+    cache_dir = _pixbuf_cache_dir()
+    if cache_dir:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+        except OSError as exc:
+            return f"cannot create {cache_dir}: {exc}"
+    return _run([exe, "--update-cache"])
+
+
+def _h_immodules(paths: Paths, doc: dict[str, Any]) -> str | None:
+    exe = _which("gtk-query-immodules-3.0")
+    if not exe:
+        return "gtk-query-immodules-3.0 not found (skipped)"
+    if paths.root != "/":
+        return "skipped (root is not /)"
+    return _run([exe, "--update-cache"])
+
+
 def _h_daemon_reload(paths: Paths, doc: dict[str, Any]) -> str | None:
     exe = _which("systemctl")
     if not exe:
@@ -191,6 +251,9 @@ HANDLERS: dict[str, Handler] = {
     "fc-cache": _h_fc_cache,
     "icon-cache": _h_icon_cache,
     "desktop-db": _h_desktop_db,
+    "mime-db": _h_mime_db,
+    "pixbuf-loaders": _h_pixbuf_loaders,
+    "immodules": _h_immodules,
     "daemon-reload": _h_daemon_reload,
     "hwdb": _h_hwdb,
     "udev-reload": _h_udev_reload,

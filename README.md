@@ -18,7 +18,7 @@ the overall design lives in the project task archive.
 tar xf zlib-1.3.2.tar.xz && cd zlib-1.3.2
 ./configure --prefix=/usr        # run the book's command as-is, fully customizable
 make
-make DESTDIR=/root/yuer/stage/zlib-1.3.2 install   # the only change: add DESTDIR
+make DESTDIR=/root/yuer_workspace/dest/zlib-1.3.2 install   # the only change: add DESTDIR
 yuer zlib-1.3.2                                    # strips automatically (keeps .dbg) + packs .chun
 yuer install zlib-1.3.2-1.x86_64.chun
 ```
@@ -34,15 +34,32 @@ yuer remove <name>                          uninstall (warns when other packages
 yuer list [name]                            installed packages (+ repository availability)
 yuer update                                 refresh the index and upgrade installed packages
 yuer search <pattern>                       filename search (local ledger + repository API)
+yuer adapt <file.deb> [--work DIR] [--ledger FILE] [--no-fix] [--pack]
+                                            adapt a vendor .deb: ELF containment/R4 audit,
+                                            auto-fix RUNPATH/global libs/scripts, optional pack
 
 python3 scripts/legacy/upgrade-ledger-v2.py [--root DIR] [--dry-run]   # one-shot: old ledger v1 -> v2
+scripts/build-chun.sh                       # self package: dist/yuer-<ver>-<YYMMDDNN>.<arch>.chun
+                                            # (scripts/make-dist.py runs it automatically)
 ```
 
-Repository configuration lives in `<root>/etc/yuer/config.json`:
+Configuration lives in `<root>/etc/yuer/config.json`:
 
 ```json
-{"repo": "https://repo.example/chunos"}
+{
+  "config_schema": 1,
+  "repo": "https://repo.example/chunos",
+  "workspace_dir": "/root/yuer_workspace"
+}
 ```
+
+`config_schema` and `repo` are optional except for repository commands; a
+missing file uses the defaults (`workspace_dir` defaults to
+`<root>/root/yuer_workspace`), while an existing broken file is an error.
+`workspace_dir` derives `src/ dest/ release/ script/ work/`: `dest/` is the
+default staging root (`--stage` / `$YUER_STAGE` override), `release/` the
+default output directory (`--out` override) and `work/` the `yuer adapt` work
+dir (`--work` override).
 
 `yuer update` fetches `<repo>/index.json` into `<root>/var/lib/yuer/server/`
 (`index.json` + `index.meta.json`) and then upgrades every installed package to
@@ -51,7 +68,7 @@ the repository's latest version. `yuer install <name>` uses the cached index
 dependencies locally. `--yes` is the default behaviour (non-interactive,
 `/etc` conflicts keep the existing file).
 
-Global options: `--stage DIR` / `--out DIR` / `--root DIR` / `--json`.
+Global options: `--stage DIR` / `--out DIR` / `--work DIR` / `--root DIR` / `--json` / `--version`.
 
 ## Hooks: actions, trigger checks, scripts (0.4.0)
 

@@ -1,18 +1,23 @@
-"""Configuration loading (forked from t0025; t0009 dropped metadata parsing).
+"""Configuration loading (t0019: workspace_dir based).
 
 Config location: ``<root>/etc/yuer/config.json`` (may be absent).
 
-**Every default is derived relative to ``<root>``**, so with ``--root /`` it is
-``/sources/yuer/...`` and with ``--root <tmp>`` it is automatically isolated to
-``<tmp>/sources/yuer/...`` — tests need no extra setup.
+**Defaults are derived relative to ``<root>``**, so with ``--root /`` the
+default workspace is ``/root/yuer_workspace`` and with ``--root <tmp>`` it is
+``<tmp>/root/yuer_workspace`` — tests stay isolated without extra setup.
 
-Fields:
+Fields (v1):
 
-| field | meaning |
-|---|---|
-| `src_dir` | material directory (user build output / ready-made trees, packing input) |
-| `build_dir` | working root: staging and built packages live under it |
-| `repo` | repository URL for `update` / `install <name>` / `search` / `list` (e.g. `https://repo.example/chunos`) |
+| field | required | meaning |
+|---|---|---|
+| `config_schema` | no | format version, currently `1`; unknown values are refused |
+| `repo` | for repository commands | repository URL (``https://repo.example/chunos``, ``file://...`` or a directory) |
+| `workspace_dir` | no | packaging workspace root; subdirectories ``src/ dest/ release/ script/ work/`` |
+
+Precedence for derived directories: explicit CLI flag (``--stage`` / ``--out``
+/ ``--work``) -> ``$YUER_STAGE`` (stage only) -> config file -> built-in
+default.  A missing config file uses the defaults; **an existing but broken
+file is an error** (silence used to hide typos such as a misspelled ``repo``).
 """
 
 from __future__ import annotations
@@ -24,6 +29,8 @@ from typing import Any
 from .core.paths import Paths
 
 CONFIG_REL = os.path.join("etc", "yuer", "config.json")
+CONFIG_SCHEMA = 1
+WORKSPACE_SUBDIRS = ("src", "dest", "release", "script", "work")
 
 
 def repo_root() -> str:
@@ -31,17 +38,12 @@ def repo_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def stage_root(explicit: str | None = None) -> str:
-    """Packaging staging root: ``--stage`` -> ``$YUER_STAGE`` ->
-    ``$YUER_HOME/stage`` -> ``<repo>/stage``."""
-    if explicit:
-        return os.path.abspath(os.path.expanduser(explicit))
-    env = os.environ.get("YUER_STAGE")
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
-    home = os.environ.get("YUER_HOME")
-    base = os.path.abspath(os.path.expanduser(home)) if home else repo_root()
-    return os.path.join(base, "stage")
+class ConfigError(RuntimeError):
+    """Configuration file exists but is unusable."""
+
+
+def _paths(root: str | Paths = "/") -> Paths:
+    return root if isinstance(root, Paths) else Paths(root)
 
 
 def split_name_version(dirname: str) -> tuple[str, str]:
@@ -61,33 +63,68 @@ def split_name_version(dirname: str) -> tuple[str, str]:
     )
 
 
-class ConfigError(RuntimeError):
-    """Configuration missing or unusable."""
-
-
 def config_path(paths: Paths) -> str:
     return os.path.join(paths.root, CONFIG_REL)
 
 
+def _resolve_path(paths: Paths, value: str) -> str:
+    value = os.path.expanduser(value)
+    if not os.path.isabs(value):
+        value = os.path.join(paths.root, value)
+    return os.path.abspath(value)
+
+
 def defaults(paths: Paths) -> dict[str, Any]:
-    base = os.path.join(paths.root, "sources", "yuer")
     return {
-        "src_dir": os.path.join(base, "src"),
-        "build_dir": os.path.join(base, "build"),
+        "config_schema": CONFIG_SCHEMA,
+        "repo": "",
+        "workspace_dir": os.path.join(paths.root, "root", "yuer_workspace"),
     }
 
 
 def load(paths: Paths) -> dict[str, Any]:
-    """Defaults plus user config. A missing or broken user file is **not an
-    error**: the defaults are used directly."""
+    """Defaults plus user config.
+
+    A missing file is fine (defaults are used).  A file that exists but is not
+    readable valid JSON with the right types raises :class:`ConfigError`.
+    Unknown keys are ignored for forward compatibility.
+    """
     doc = defaults(paths)
+    target = config_path(paths)
     try:
-        with open(config_path(paths), encoding="utf-8") as fh:
-            user = json.load(fh)
-    except (OSError, ValueError):
+        with open(target, encoding="utf-8") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
         return doc
-    if isinstance(user, dict):
-        doc.update({key: value for key, value in user.items() if value is not None})
+    except OSError as exc:
+        raise ConfigError(f"cannot read {target}: {exc}") from None
+    try:
+        user = json.loads(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{target}: invalid JSON: {exc}") from None
+    if not isinstance(user, dict):
+        raise ConfigError(f"{target}: top-level JSON value must be an object")
+    if "config_schema" in user:
+        schema = user["config_schema"]
+        if isinstance(schema, bool) or not isinstance(schema, int) or schema != CONFIG_SCHEMA:
+            raise ConfigError(
+                f"{target}: unsupported config_schema {schema!r} "
+                f"(expected {CONFIG_SCHEMA})"
+            )
+    if "repo" in user:
+        repo = user["repo"]
+        if repo is None:
+            repo = ""
+        if not isinstance(repo, str):
+            raise ConfigError(f'{target}: "repo" must be a string')
+        doc["repo"] = repo.strip()
+    if "workspace_dir" in user:
+        workspace = user["workspace_dir"]
+        if not isinstance(workspace, str) or not workspace.strip():
+            raise ConfigError(
+                f'{target}: "workspace_dir" must be a non-empty string'
+            )
+        doc["workspace_dir"] = _resolve_path(paths, workspace.strip())
     return doc
 
 
@@ -102,20 +139,58 @@ def save(paths: Paths, doc: dict[str, Any]) -> str:
     return target
 
 
+# --------------------------------------------------------------------------
+# Derived directories
+# --------------------------------------------------------------------------
+def workspace_dir(paths: Paths, doc: dict[str, Any] | None = None) -> str:
+    """The resolved workspace root."""
+    return str((doc if doc is not None else load(paths))["workspace_dir"])
+
+
+def workspace_dirs(paths: Paths, doc: dict[str, Any] | None = None) -> dict[str, str]:
+    """All workspace subdirectories (``src/dest/release/script/work``)."""
+    base = workspace_dir(paths, doc)
+    return {name: os.path.join(base, name) for name in WORKSPACE_SUBDIRS}
+
+
+def stage_root(explicit: str | None = None, root: str | Paths = "/") -> str:
+    """Packaging staging root: ``--stage`` -> ``$YUER_STAGE`` ->
+    ``<workspace_dir>/dest``."""
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    env = os.environ.get("YUER_STAGE")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    return workspace_dirs(_paths(root))["dest"]
+
+
+def out_dir(explicit: str | None = None, root: str | Paths = "/") -> str:
+    """Package output root: ``--out`` -> ``<workspace_dir>/release``."""
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    return workspace_dirs(_paths(root))["release"]
+
+
+def work_dir(explicit: str | None = None, root: str | Paths = "/") -> str:
+    """Adapt work directory: ``--work`` -> ``<workspace_dir>/work``."""
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    return workspace_dirs(_paths(root))["work"]
+
+
+# --------------------------------------------------------------------------
+# Legacy helpers (kept for API compatibility; workspace_dir is the source)
+# --------------------------------------------------------------------------
 def workdirs(paths: Paths) -> dict[str, str]:
-    """Return ``{src, build, dest_root}``, creating the directories when
-    needed."""
-    doc = load(paths)
-    src = str(doc["src_dir"])
-    build = str(doc["build_dir"])
-    for directory in (src, build):
+    """Return ``{src, build}``, creating the directories when needed."""
+    dirs = workspace_dirs(paths)
+    for directory in (dirs["src"], dirs["dest"]):
         os.makedirs(directory, exist_ok=True)
-    return {"src": src, "build": build}
+    return {"src": dirs["src"], "build": dirs["dest"]}
 
 
 def package_dirs(paths: Paths, name: str, version: str = "") -> dict[str, str]:
-    """The three directories of a single package: ``SRC_DIR`` is global and
-    shared, ``BUILD_DIR`` / ``PKG_DEST`` are per package."""
+    """The three directories of a single package (legacy helper)."""
     dirs = workdirs(paths)
     leaf = f"{name}-{version}" if version else name
     build = os.path.join(dirs["build"], leaf)

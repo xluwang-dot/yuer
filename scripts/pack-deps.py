@@ -36,6 +36,10 @@ import re
 import struct
 import sys
 
+# Never leave __pycache__ inside the installed package tree (read-only image /
+# ledger-owned files under /usr/lib/yuer).
+sys.dont_write_bytecode = True
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)

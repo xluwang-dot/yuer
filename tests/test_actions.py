@@ -412,6 +412,87 @@ class HookRunTests(Base):
         self.assertEqual(warnings, [])
         self.assertEqual(run.call_args[0][0], ["/sbin/ldconfig", "-r", self.root])
 
+    def test_mime_db_uses_root_path(self) -> None:
+        os.makedirs(os.path.join(self.root, "usr/share/mime"), exist_ok=True)
+        fake = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(
+            hookrun, "_which", return_value="/usr/bin/update-mime-database"
+        ):
+            with mock.patch("yuer.hookrun.subprocess.run", return_value=fake) as run:
+                warnings = hookrun.run_actions(
+                    self.paths,
+                    {"hooks": {"postinstall": ["mime-db"]}},
+                    "postinstall",
+                )
+        self.assertEqual(warnings, [])
+        self.assertEqual(
+            run.call_args[0][0],
+            ["/usr/bin/update-mime-database", os.path.join(self.root, "usr/share/mime")],
+        )
+
+    def test_mime_db_missing_dir_is_noop(self) -> None:
+        with mock.patch.object(
+            hookrun, "_which", return_value="/usr/bin/update-mime-database"
+        ):
+            with mock.patch("yuer.hookrun.subprocess.run") as run:
+                warnings = hookrun.run_actions(
+                    self.paths,
+                    {"hooks": {"postinstall": ["mime-db"]}},
+                    "postinstall",
+                )
+        self.assertEqual(warnings, [])
+        run.assert_not_called()
+
+    def test_pixbuf_loaders_and_immodules(self) -> None:
+        # root != / : skipped entirely (never touches the host)
+        with mock.patch.object(hookrun, "_which", return_value="/fake/q"):
+            warnings = hookrun.run_actions(
+                self.paths,
+                {"hooks": {"postinstall": ["pixbuf-loaders", "immodules"]}},
+                "postinstall",
+            )
+        self.assertEqual(len(warnings), 2)
+        for item in warnings:
+            self.assertIn("root is not /", item)
+        # root / : runs the cache-update command
+        fake = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(hookrun, "_which", return_value="/fake/q"):
+            with mock.patch("yuer.hookrun.subprocess.run", return_value=fake) as run:
+                warnings = hookrun.run_actions(
+                    Paths("/"),
+                    {"hooks": {"postinstall": ["pixbuf-loaders", "immodules"]}},
+                    "postinstall",
+                )
+        self.assertEqual(warnings, [])
+        self.assertIn(
+            ["/fake/q", "--update-cache"],
+            [call[0][0] for call in run.call_args_list],
+        )
+
+    def test_pixbuf_loaders_creates_cache_dir(self) -> None:
+        cache = os.path.join(self.root, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache")
+        pkg = mock.Mock(returncode=0, stdout=cache + "\n", stderr="")
+        run = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(
+            hookrun, "_which", side_effect=lambda n: f"/fake/{n}"
+        ), mock.patch("yuer.hookrun.subprocess.run", side_effect=[pkg, run]) as proc:
+            warnings = hookrun.run_actions(
+                Paths("/"), {"hooks": {"postinstall": ["pixbuf-loaders"]}}, "postinstall"
+            )
+        self.assertEqual(warnings, [])
+        self.assertTrue(os.path.isdir(os.path.dirname(cache)))
+        self.assertEqual(proc.call_args_list[0][0][0][0], "/fake/pkg-config")
+        self.assertEqual(proc.call_args_list[1][0][0], ["/fake/gdk-pixbuf-query-loaders", "--update-cache"])
+
+    def test_pixbuf_loaders_missing_tool(self) -> None:
+        with mock.patch.object(hookrun, "_which", return_value=None):
+            warnings = hookrun.run_actions(
+                Paths("/"),
+                {"hooks": {"postinstall": ["pixbuf-loaders"]}},
+                "postinstall",
+            )
+        self.assertIn("gdk-pixbuf-query-loaders not found", warnings[0])
+
     def test_sysusers_missing_tool(self) -> None:
         with mock.patch.object(hookrun, "_which", return_value=None):
             warnings = hookrun.run_actions(

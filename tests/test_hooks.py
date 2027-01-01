@@ -10,12 +10,14 @@ from yuer.core import hooks
 class HookPolicyTests(unittest.TestCase):
     def test_allowed_postinstall(self) -> None:
         for action in ("ldconfig", "install-info", "make-ca", "fc-cache",
-                       "icon-cache", "desktop-db", "daemon-reload", "hwdb"):
+                       "icon-cache", "desktop-db", "mime-db", "pixbuf-loaders",
+                       "immodules", "daemon-reload", "hwdb"):
             self.assertIsNone(hooks.check(action, "postinstall"), action)
 
     def test_allowed_preremove(self) -> None:
         for action in ("install-info-remove", "ldconfig", "fc-cache",
-                       "icon-cache", "desktop-db", "daemon-reload"):
+                       "icon-cache", "desktop-db", "mime-db",
+                       "pixbuf-loaders", "immodules", "daemon-reload"):
             self.assertIsNone(hooks.check(action, "preremove"), action)
 
     def test_wrong_phase(self) -> None:

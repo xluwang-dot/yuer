@@ -149,6 +149,8 @@ def ledger_paths(pkgdb_path: str) -> set[str]:
     out: set[str] = set()
     for entry in (db.get("packages") or {}).values():
         for row in entry.get("files") or []:
+            if row.get("kind") == "dir":
+                continue
             path = str(row.get("path") or "").lstrip("/")
             if path:
                 out.add(path)

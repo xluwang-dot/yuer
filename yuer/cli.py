@@ -728,7 +728,7 @@ def _adapt(args: argparse.Namespace, json_mode: bool) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if not result["blockers"] else 1
 
-    _print_deb(result)
+    adaptlib.auditlib._print_deb(result)
     print(f"adapt: stage {result['stage']}")
     for change in result.get("fixes") or []:
         print(f"  fix: {change}")

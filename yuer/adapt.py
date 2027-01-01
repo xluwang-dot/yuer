@@ -78,12 +78,14 @@ def default_ledger(root: str = "/") -> str | None:
     return None
 
 
-def _find_stage_files(stage: str) -> dict[str, str]:
-    """Map bundled library basename / DT_SONAME -> stage-relative path.
+def _stage_library_map(stage: str) -> dict[str, list[str]]:
+    """Map library basename / DT_SONAME -> all stage-relative paths.
 
-    Prefers the copy under ``opt/`` when a name appears more than once.
+    Several copies can share one soname (e.g. WeChat ships libffmpeg.so in
+    three VLC plugin directories); the caller picks the copy closest to the
+    referring ELF (or one already reachable via its RUNPATH).
     """
-    found: dict[str, str] = {}
+    found: dict[str, list[str]] = {}
     for root, _dirs, files in os.walk(stage):
         for name in sorted(files):
             full = os.path.join(root, name)
@@ -97,10 +99,21 @@ def _find_stage_files(stage: str) -> dict[str, str]:
                 if info is not None and info.soname:
                     keys.append(info.soname)
             for key in keys:
-                old = found.get(key)
-                if old is None or (rel.startswith("opt/") and not old.startswith("opt/")):
-                    found[key] = rel
+                found.setdefault(key, [])
+                if rel not in found[key]:
+                    found[key].append(rel)
     return found
+
+
+def _path_distance(a: str, b: str) -> int:
+    pa = [part for part in a.split("/") if part]
+    pb = [part for part in b.split("/") if part]
+    common = 0
+    for left, right in zip(pa, pb):
+        if left != right:
+            break
+        common += 1
+    return len(pa) + len(pb) - 2 * common
 
 
 def _all_needed(stage: str) -> set[str]:
@@ -158,6 +171,32 @@ def _refresh_stage(report: dict[str, Any], stage: str, sons: dict[str, str]) -> 
     fresh = auditlib.audit_stage(stage, sons)
     for key in ("files", "elfs", "layout", "deps", "private", "glibc_max"):
         report[key] = fresh[key]
+
+
+def _fix_absolute_symlinks(
+    stage: str, report: dict[str, Any],
+    changes: list[str], blockers: list[str],
+) -> bool:
+    """Rewrite package-internal absolute symlinks to relative targets."""
+    items = report["layout"].get("abs_symlinks") or []
+    if not items:
+        return False
+    changed = False
+    for item in items:
+        rel, _, target = item.partition(" -> ")
+        full = os.path.join(stage, rel)
+        dest = os.path.join(stage, target.lstrip("/"))
+        if not os.path.islink(full):
+            continue
+        if not os.path.lexists(dest):
+            blockers.append(f"absolute symlink target not in package: {item}")
+            continue
+        new_target = os.path.relpath(dest, os.path.dirname(full)).replace(os.sep, "/")
+        os.unlink(full)
+        os.symlink(new_target, full)
+        changes.append(f"relative symlink: {rel} -> {new_target} (was {target})")
+        changed = True
+    return changed
 
 
 def _drop_loader_configs(stage: str, report: dict[str, Any], changes: list[str]) -> bool:
@@ -218,25 +257,53 @@ def _fix_runpaths(
     if not patchelf:
         blockers.append("patchelf not found; RUNPATH closure still broken (R1)")
         return False
-    bundled = _find_stage_files(stage)
-    by_elf: dict[str, list[str]] = {}
+    library_map = _stage_library_map(stage)
+    by_elf: dict[str, set[str]] = {}
     for soname, elfs in exposed.items():
-        lib = bundled.get(soname)
-        if not lib:
-            blockers.append(f"bundled library not found in stage: {soname}")
-            continue
-        libdir = posixpath.dirname(lib)
         for elf in elfs:
-            by_elf.setdefault(elf, []).append(libdir)
+            by_elf.setdefault(elf, set()).add(soname)
     changed = False
-    for elf, dirs in sorted(by_elf.items()):
-        elf_dir = posixpath.dirname(elf)
-        origins: list[str] = []
-        for directory in sorted(set(dirs)):
-            rel = posixpath.relpath(directory or ".", elf_dir or ".")
-            origins.append("$ORIGIN" if rel == "." else "$ORIGIN/" + rel)
-        runpath = ":".join(sorted(set(origins)))
+    for elf, extra_needed in sorted(by_elf.items()):
         full = os.path.join(stage, elf)
+        elf_dir = posixpath.dirname(elf)
+        info = None
+        if not os.path.islink(full) and auditlib._is_elf(full):
+            try:
+                info = elflib.parse(full)
+            except Exception:
+                info = None
+        existing_tokens: list[str] = []
+        existing_dirs: set[str] = set()
+        needed: set[str] = set(extra_needed)
+        if info is not None:
+            needed.update(info.needed)
+            raw = info.runpath if info.runpath is not None else info.rpath
+            if raw:
+                existing_tokens = [tok for tok in raw.split(":") if tok]
+            existing_dirs = set(auditlib._origin_dirs(info, elf))
+        tokens = list(existing_tokens)
+        for soname in sorted(needed):
+            candidates = library_map.get(soname) or []
+            if not candidates:
+                continue
+            dirs = [posixpath.dirname(rel) for rel in candidates]
+            covered = [directory for directory in dirs if directory in existing_dirs]
+            if covered:
+                target_dir = sorted(covered)[0]
+            else:
+                target_dir = min(
+                    sorted(set(dirs)),
+                    key=lambda directory: (_path_distance(directory, elf_dir), directory),
+                )
+            if target_dir in existing_dirs:
+                continue  # already covered by an existing $ORIGIN token
+            rel = posixpath.relpath(target_dir or ".", elf_dir or ".")
+            token = "$ORIGIN" if rel == "." else "$ORIGIN/" + rel
+            if token not in tokens:
+                tokens.append(token)
+        if tokens == existing_tokens:
+            continue  # nothing to add (e.g. covered by the existing RUNPATH)
+        runpath = ":".join(dict.fromkeys(tokens))
         proc = subprocess.run(
             [patchelf, "--set-rpath", runpath, full],
             capture_output=True, text=True, check=False,
@@ -440,6 +507,8 @@ def adapt_deb(
     blockers: list[str] = []
 
     if fix:
+        if _fix_absolute_symlinks(stage, report, changes, blockers):
+            _refresh_stage(report, stage, sons)
         if _drop_loader_configs(stage, report, changes):
             _refresh_stage(report, stage, sons)
         if _relocate_global_libs(stage, report, name, changes, blockers):

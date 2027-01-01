@@ -186,6 +186,27 @@ class AdaptDebTests(unittest.TestCase):
         self.assertTrue(any("postinst" in item for item in result["blockers"]))
         self.assertIsNone(result["packed"])
 
+    def test_absolute_symlink_rewritten_relative(self) -> None:
+        stage = os.path.join(self.base, "stage")
+        os.makedirs(os.path.join(stage, "etc/fonts/conf.d"))
+        os.makedirs(os.path.join(stage, "etc/fonts/conf.avail"))
+        with open(os.path.join(stage, "etc/fonts/conf.avail/40-wps.conf"), "w") as h:
+            h.write("<fontconfig/>")
+        os.symlink(
+            "/etc/fonts/conf.avail/40-wps.conf",
+            os.path.join(stage, "etc/fonts/conf.d/40-wps.conf"),
+        )
+        report = {"layout": {"abs_symlinks": [
+            "etc/fonts/conf.d/40-wps.conf -> /etc/fonts/conf.avail/40-wps.conf",
+        ]}}
+        changes: list[str] = []
+        blockers: list[str] = []
+        changed = adapt._fix_absolute_symlinks(stage, report, changes, blockers)
+        self.assertTrue(changed)
+        link = os.path.join(stage, "etc/fonts/conf.d/40-wps.conf")
+        self.assertEqual(os.readlink(link), "../conf.avail/40-wps.conf")
+        self.assertEqual(blockers, [])
+
     def test_loader_config_is_removed(self) -> None:
         deb = self._deb(
             "ldcfg.deb",
@@ -257,12 +278,51 @@ class AdaptDebTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--set-rpath") + 1], "$ORIGIN/../lib")
         self.assertEqual(blockers, [])
 
+    def test_fix_runpaths_preserves_existing_and_picks_closest_copy(self) -> None:
+        stage = os.path.join(self.base, "stage")
+        os.makedirs(os.path.join(stage, "opt/demo/bin"))
+        os.makedirs(os.path.join(stage, "opt/demo/lib"))
+        os.makedirs(os.path.join(stage, "opt/demo/other"))
+        _minimal_elf(
+            os.path.join(stage, "opt/demo/bin/demo"),
+            needed=["libfoo.so.1", "libvlccore.so.9"],
+            runpath="${ORIGIN}",
+        )
+        with open(os.path.join(stage, "opt/demo/bin/libfoo.so.1"), "wb") as h:
+            h.write(b"x")
+        with open(os.path.join(stage, "opt/demo/other/libfoo.so.1"), "wb") as h:
+            h.write(b"x")
+        with open(os.path.join(stage, "opt/demo/lib/libvlccore.so.9"), "wb") as h:
+            h.write(b"x")
+        report = {"private": {"exposed": {"libvlccore.so.9": ["opt/demo/bin/demo"]}}}
+        proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(adapt.shutil, "which", return_value="/usr/bin/patchelf"):
+            with mock.patch.object(adapt.subprocess, "run", return_value=proc) as run:
+                adapt._fix_runpaths(stage, report, [], [])
+        runpath = run.call_args[0][0][run.call_args[0][0].index("--set-rpath") + 1]
+        self.assertIn("${ORIGIN}", runpath)
+        self.assertIn("$ORIGIN/..", runpath)
+        self.assertNotIn("other", runpath)
+
     def test_fix_runpaths_without_patchelf_is_blocker(self) -> None:
         report = {"private": {"exposed": {"libfoo.so.1": ["opt/demo/bin/demo"]}}}
         blockers: list[str] = []
         with mock.patch.object(adapt.shutil, "which", return_value=None):
             adapt._fix_runpaths(self.base, report, [], blockers)
         self.assertTrue(any("patchelf" in item for item in blockers))
+
+    def test_cli_adapt_human_output(self) -> None:
+        deb = self._deb("human.deb")
+        work = os.path.join(self.base, "work")
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main([
+                "adapt", deb, "--work", work, "--ledger", self.ledger,
+            ])
+        self.assertEqual(rc, 0)
+        self.assertIn("adapt: stage ", out.getvalue())
+        self.assertIn("verdict:", out.getvalue())
 
     def test_cli_adapt_json_and_pack(self) -> None:
         deb = self._deb("cli.deb")

@@ -319,6 +319,67 @@ def _fix_runpaths(
     return changed
 
 
+def _externalize_libs(
+    stage: str, targets: dict[str, str],
+    changes: list[str], blockers: list[str],
+) -> bool:
+    """Drop bundled copies of libraries the ledger provides (R4).
+
+    Removes the real files plus any symlink aliases (``libfoo.so`` ->
+    ``libfoo.so.1`` -> ``libfoo.so.1.2.3``).  The dependency is re-derived by
+    the following audit: the remaining ``DT_NEEDED`` is now covered by the
+    ledger provider and ends up in ``depends``.
+    """
+    if not targets:
+        return False
+    library_map = _stage_library_map(stage)
+    symlinks: list[tuple[str, str]] = []
+    for root, _dirs, files in os.walk(stage):
+        for name in files:
+            full = os.path.join(root, name)
+            if not os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, stage).replace(os.sep, "/")
+            target = os.readlink(full)
+            if os.path.isabs(target):
+                target_rel = target.lstrip("/")
+            else:
+                target_rel = os.path.normpath(
+                    os.path.join(os.path.dirname(rel), target)
+                ).replace(os.sep, "/")
+            symlinks.append((rel, target_rel))
+    changed = False
+    for soname, provider in sorted(targets.items()):
+        candidates = set(library_map.get(soname) or [])
+        if not candidates:
+            blockers.append(f"externalize: bundled file not found for {soname}")
+            continue
+        while True:
+            added = False
+            for rel, target in symlinks:
+                if rel not in candidates and target in candidates:
+                    candidates.add(rel)
+                    added = True
+            if not added:
+                break
+        removed = 0
+        for rel in sorted(candidates):
+            full = os.path.join(stage, rel)
+            if not os.path.lexists(full):
+                continue
+            try:
+                os.unlink(full)
+                removed += 1
+            except OSError as exc:
+                blockers.append(f"externalize: cannot remove {rel}: {exc}")
+        if removed:
+            changes.append(
+                f"externalized {soname} <- {provider} (removed {removed} file(s))"
+            )
+            changed = True
+    return changed
+
+
 def _inject_deb_arg(text: str, arg: str) -> str:
     lines = text.splitlines(keepends=True)
     header: list[str] = []
@@ -475,6 +536,9 @@ def adapt_deb(
     strip: bool = True,
     keep_debug: bool = False,
     progress: bool = False,
+    drop_files: list[str] | None = None,
+    script_overrides: str | None = None,
+    externalize: list[str] | None = None,
 ) -> dict[str, Any]:
     """Adapt one ``.deb``; returns the audit report + adapt details."""
     if not os.path.isfile(deb_path):
@@ -507,6 +571,58 @@ def adapt_deb(
     blockers: list[str] = []
 
     if fix:
+        control_dir = os.path.join(os.path.dirname(stage), "control")
+        if drop_files:
+            for rel in drop_files:
+                rel = rel.strip()
+                if not rel:
+                    continue
+                if rel.startswith("/") or ".." in rel.split("/"):
+                    blockers.append(f"drop-files: illegal path {rel!r}")
+                    continue
+                full = os.path.join(stage, rel)
+                if not os.path.lexists(full):
+                    blockers.append(f"drop-files: not found: {rel}")
+                    continue
+                if os.path.isdir(full) and not os.path.islink(full):
+                    blockers.append(f"drop-files: is a directory: {rel}")
+                    continue
+                os.unlink(full)
+                changes.append(f"dropped file: {rel}")
+            _refresh_stage(report, stage, sons)
+        if script_overrides:
+            if not os.path.isdir(script_overrides):
+                blockers.append(f"script-overrides: not a directory: {script_overrides}")
+            else:
+                touched = False
+                for script_name in ("preinst", "postinst", "prerm", "postrm"):
+                    source = os.path.join(script_overrides, script_name)
+                    if not os.path.isfile(source):
+                        continue
+                    with open(source, encoding="utf-8", errors="replace") as handle:
+                        text_o = handle.read()
+                    with open(os.path.join(control_dir, script_name), "w", encoding="utf-8") as handle:
+                        handle.write(text_o)
+                    changes.append(f"script override: {script_name} (from {script_overrides})")
+                    touched = True
+                if touched:
+                    report["scripts"] = auditlib.audit_scripts(control_dir, ledger_files)
+        if externalize is not None:
+            candidates = dict(report["private"].get("externalizable") or {})
+            if any(item == "*" for item in externalize):
+                selected = candidates
+            else:
+                selected = {}
+                for soname in externalize:
+                    if soname in candidates:
+                        selected[soname] = candidates[soname]
+                    else:
+                        blockers.append(
+                            f"externalize: not an R4 candidate: {soname} "
+                            f"(candidates: {', '.join(sorted(candidates))})"
+                        )
+            if _externalize_libs(stage, selected, changes, blockers):
+                _refresh_stage(report, stage, sons)
         if _fix_absolute_symlinks(stage, report, changes, blockers):
             _refresh_stage(report, stage, sons)
         if _drop_loader_configs(stage, report, changes):

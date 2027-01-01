@@ -96,6 +96,13 @@ def _parser() -> argparse.ArgumentParser:
                         help="adapt: report only (do not fix the stage / ship scripts)")
     parser.add_argument("--pack", action="store_true",
                         help="adapt: pack the adapted stage with yuer pack when clean")
+    parser.add_argument("--drop-files", dest="drop_files", default=None,
+                        help="adapt: comma separated stage-relative files to drop")
+    parser.add_argument("--script-overrides", dest="script_overrides", default=None,
+                        help="adapt: directory with reviewed preinst/postinst/prerm/postrm")
+    parser.add_argument("--externalize", nargs="?", const="*", default=None,
+                        help="adapt: externalize bundled libs found in the ledger "
+                             "(no value = all R4 candidates; or comma separated sonames)")
     parser.add_argument("target", nargs="?",
                         help="directory name (bison-3.8.2) or command pack/install/remove/list/update/search/adapt")
     parser.add_argument("rest", nargs="*", help=argparse.SUPPRESS)
@@ -689,12 +696,21 @@ def _adapt(args: argparse.Namespace, json_mode: bool) -> int:
     package = args.rest[0]
     work = config.work_dir(args.work, args.root)
     ledger = args.ledger or adaptlib.default_ledger(where)
+    externalize = None
+    if args.externalize is not None:
+        externalize = (
+            ["*"] if args.externalize == "*"
+            else _csv(args.externalize)
+        )
     result = adaptlib.adapt_deb(
         package,
         work=work,
         ledger=ledger,
         fix=not args.no_fix,
         pack=False,
+        drop_files=_csv(args.drop_files) if args.drop_files else None,
+        script_overrides=args.script_overrides,
+        externalize=externalize,
     )
     meta = result.get("package_meta") or {}
     packed = None

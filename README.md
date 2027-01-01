@@ -35,8 +35,11 @@ yuer list [name]                            installed packages (+ repository ava
 yuer update                                 refresh the index and upgrade installed packages
 yuer search <pattern>                       filename search (local ledger + repository API)
 yuer adapt <file.deb> [--work DIR] [--ledger FILE] [--no-fix] [--pack]
+                    [--drop-files a,b] [--script-overrides DIR] [--externalize[=LIST]]
                                             adapt a vendor .deb: ELF containment/R4 audit,
-                                            auto-fix RUNPATH/global libs/scripts, optional pack
+                                            auto-fix RUNPATH/global libs/scripts, optional pack;
+                                            drop reviewed files, override maintainer scripts,
+                                            externalize bundled libs the ledger provides
 
 python3 scripts/legacy/upgrade-ledger-v2.py [--root DIR] [--dry-run]   # one-shot: old ledger v1 -> v2
 scripts/build-chun.sh                       # self package: dist/yuer-<ver>-<YYMMDDNN>.<arch>.chun

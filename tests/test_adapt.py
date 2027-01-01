@@ -311,6 +311,64 @@ class AdaptDebTests(unittest.TestCase):
             adapt._fix_runpaths(self.base, report, [], blockers)
         self.assertTrue(any("patchelf" in item for item in blockers))
 
+    def test_externalize_libs_removes_chain(self) -> None:
+        stage = os.path.join(self.base, "stage")
+        os.makedirs(os.path.join(stage, "opt/demo/lib"))
+        os.makedirs(os.path.join(stage, "opt/demo/keep"))
+        _minimal_elf(
+            os.path.join(stage, "opt/demo/lib/libfoo.so.1.2"),
+            soname="libfoo.so.1",
+        )
+        os.symlink("libfoo.so.1.2", os.path.join(stage, "opt/demo/lib/libfoo.so.1"))
+        os.symlink("libfoo.so.1", os.path.join(stage, "opt/demo/lib/libfoo.so"))
+        with open(os.path.join(stage, "opt/demo/keep/libbar.so.1"), "wb") as h:
+            h.write(b"x")
+        changes: list[str] = []
+        blockers: list[str] = []
+        changed = adapt._externalize_libs(
+            stage, {"libfoo.so.1": "ffmpeg"}, changes, blockers
+        )
+        self.assertTrue(changed)
+        self.assertEqual(blockers, [])
+        self.assertFalse(os.path.lexists(
+            os.path.join(stage, "opt/demo/lib/libfoo.so.1.2")))
+        self.assertFalse(os.path.lexists(
+            os.path.join(stage, "opt/demo/lib/libfoo.so.1")))
+        self.assertFalse(os.path.lexists(
+            os.path.join(stage, "opt/demo/lib/libfoo.so")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(stage, "opt/demo/keep/libbar.so.1")))
+        self.assertTrue(any("libfoo.so.1 <- ffmpeg" in c for c in changes))
+
+    def test_adapt_drop_files_and_script_overrides(self) -> None:
+        deb = self._deb(
+            "drop.deb",
+            files={
+                "opt/demo/data.txt": b"x",
+                "opt/demo/extra.bin": b"y",
+            },
+            scripts={"postinst": b"#!/bin/sh\nwget http://example.invalid/x\n"},
+        )
+        overrides = os.path.join(self.base, "overrides")
+        os.makedirs(overrides)
+        with open(os.path.join(overrides, "postinst"), "w") as h:
+            h.write("#!/bin/sh\necho ok\n")
+        result = adapt.adapt_deb(
+            deb,
+            work=os.path.join(self.base, "work"),
+            ledger=self.ledger,
+            drop_files=["opt/demo/extra.bin"],
+            script_overrides=overrides,
+        )
+        self.assertEqual(result["blockers"], [])
+        stage = result["stage"]
+        self.assertFalse(os.path.exists(os.path.join(stage, "opt/demo/extra.bin")))
+        self.assertIn("usr/share/yuer/actions/demo/postinstall.sh",
+                      result["shipped_scripts"])
+        with open(os.path.join(stage, "usr/share/yuer/actions/demo/postinstall.sh")) as h:
+            self.assertIn("echo ok", h.read())
+        self.assertTrue(any("script override: postinst" in c for c in result["fixes"]))
+
     def test_cli_adapt_human_output(self) -> None:
         deb = self._deb("human.deb")
         work = os.path.join(self.base, "work")

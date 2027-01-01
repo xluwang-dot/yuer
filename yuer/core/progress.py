@@ -15,6 +15,8 @@ from __future__ import annotations
 import sys
 from typing import TextIO
 
+BAR_WIDTH = 40
+
 
 class Progress:
     """Report ``n / total`` items as they are processed."""
@@ -46,7 +48,7 @@ class Progress:
         self.n += 1
         if self.tty:
             pct = int(self.n * 100 / self.total)
-            width = 20
+            width = BAR_WIDTH
             filled = int(width * self.n / self.total)
             bar = "#" * filled + "." * (width - filled)
             print(

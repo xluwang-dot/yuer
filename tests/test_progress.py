@@ -44,7 +44,7 @@ class ProgressTests(unittest.TestCase):
         text = err.getvalue()
         self.assertEqual(text.count("\r"), 4)
         self.assertTrue(text.endswith("(100%)\n"))
-        self.assertIn("pack: [####################]", text)
+        self.assertIn("pack: [" + "#" * 40 + "]", text)
 
     def test_tick_beyond_total_is_ignored(self) -> None:
         err = io.StringIO()
